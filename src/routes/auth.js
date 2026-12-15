@@ -1,0 +1,138 @@
+import express from 'express';
+import bcrypt from 'bcryptjs';
+import User from '../models/User.js';
+import School from '../models/School.js';
+import { signToken, requireAuth, attachSchoolBranding } from '../middleware/auth.js';
+
+const router = express.Router();
+
+// Separate Admin Login
+router.post('/admin/login', async (req, res) => {
+  try {
+    const { email, password } = req.body || {};
+    if (!email || !password) {
+      return res.status(400).json({ message: 'Email and password are required' });
+    }
+    const user = await User.findOne({
+      email: String(email).trim().toLowerCase(),
+      role: { $in: ['admin', 'super_admin'] }
+    });
+    if (!user) {
+      return res.status(401).json({ message: 'Invalid admin credentials' });
+    }
+    const valid = await bcrypt.compare(password, user.passwordHash);
+    if (!valid) {
+      return res.status(401).json({ message: 'Invalid admin credentials' });
+    }
+    const token = signToken(user);
+    const { passwordHash, ...safeUser } = user.toObject();
+    res.json({ token, user: await attachSchoolBranding(safeUser) });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
+
+// Student Login (by email or mobile)
+router.post('/student/login', async (req, res) => {
+  try {
+    const { identifier, email, password } = req.body || {};
+    const loginId = String(identifier || email || '').trim().toLowerCase();
+    if (!loginId || !password) {
+      return res.status(400).json({ message: 'Email/Mobile and password are required' });
+    }
+    const user = await User.findOne({
+      role: 'student',
+      $or: [{ email: loginId }, { mobile: loginId }, { rollNo: loginId.toUpperCase() }]
+    });
+    if (!user) {
+      return res.status(401).json({ message: 'Invalid student credentials' });
+    }
+    const valid = await bcrypt.compare(password, user.passwordHash);
+    if (!valid) {
+      return res.status(401).json({ message: 'Invalid student credentials' });
+    }
+    user.lastSeenAt = new Date();
+    await user.save();
+    const token = signToken(user);
+    const { passwordHash, ...safeUser } = user.toObject();
+    res.json({ token, user: await attachSchoolBranding(safeUser) });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
+
+// Student Registration (from 5-step onboarding)
+router.post('/student/register', async (req, res) => {
+  try {
+    const { name, email, mobile, password, classLevel, preparingFor, examYear, schoolName } = req.body || {};
+    if (!name || !email || !password) {
+      return res.status(400).json({ message: 'Name, email and password are required' });
+    }
+    const normalizedEmail = String(email).trim().toLowerCase();
+    const existing = await User.findOne({ email: normalizedEmail });
+    if (existing) {
+      return res.status(409).json({ message: 'An account with this email already exists' });
+    }
+    const passwordHash = await bcrypt.hash(password, 10);
+    const count = await User.countDocuments({ role: 'student' });
+    const rollNo = `ZN${new Date().getFullYear()}${String(count + 1).padStart(4, '0')}`;
+    const isNeet = Array.isArray(preparingFor) && preparingFor.includes('NEET') && !preparingFor.includes('JEE Main');
+    const batchName = classLevel === 'Class 11'
+      ? (isNeet ? 'XI NEET' : 'XI JEE')
+      : (isNeet ? 'XII NEET' : 'XII JEE-A');
+
+    const user = await User.create({
+      name: String(name).trim(),
+      email: normalizedEmail,
+      mobile: String(mobile || '').trim(),
+      passwordHash,
+      role: 'student',
+      rollNo,
+      classLevel: classLevel || 'Class 12',
+      preparingFor: Array.isArray(preparingFor) && preparingFor.length ? preparingFor : ['JEE Main'],
+      examYear: Number(examYear) || 2027,
+      batchName,
+      schoolName: schoolName || 'Apex Academy',
+      approvalStatus: 'approved'
+    });
+    const token = signToken(user);
+    const { passwordHash: _ph, ...safeUser } = user.toObject();
+    res.status(201).json({ token, user: await attachSchoolBranding(safeUser) });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
+
+// Public branding lookup (by ?schoolCode=..., or default school)
+router.get('/branding', async (req, res) => {
+  try {
+    const code = String(req.query.schoolCode || '').trim().toUpperCase();
+    const school = code
+      ? await School.findOne({ schoolCode: code, isActive: true })
+          .select('schoolCode schoolName displayName tagline logoUrl')
+          .lean()
+      : await School.findOne({ isActive: true })
+          .sort({ createdAt: 1 })
+          .select('schoolCode schoolName displayName tagline logoUrl')
+          .lean();
+    if (!school) return res.json({ branding: null });
+    res.json({
+      branding: {
+        schoolCode: school.schoolCode,
+        schoolName: school.schoolName,
+        displayName: school.displayName || school.schoolName,
+        tagline: school.tagline || '',
+        logoUrl: school.logoUrl || ''
+      }
+    });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
+
+// Get current logged-in user
+router.get('/me', requireAuth, (req, res) => {
+  res.json({ user: req.user });
+});
+
+export default router;
