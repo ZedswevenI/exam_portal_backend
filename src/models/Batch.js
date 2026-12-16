@@ -12,7 +12,7 @@ const BatchSchema = new mongoose.Schema(
     },
     classLevel: {
       type: String,
-      enum: ['Class 11', 'Class 12', '12th passed'],
+      trim: true,
       default: 'Class 12'
     },
     description: { type: String, default: '' },
