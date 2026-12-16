@@ -26,7 +26,7 @@ const QuestionSchema = new mongoose.Schema(
     subject: {
       type: String,
       required: true,
-      enum: ['Physics', 'Chemistry', 'Mathematics', 'Biology'],
+      trim: true,
       index: true
     },
     classNo: { type: Number, default: 12, min: 6, max: 13 },

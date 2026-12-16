@@ -6,6 +6,7 @@ import ExamAttempt from '../models/ExamAttempt.js';
 import User from '../models/User.js';
 import Batch from '../models/Batch.js';
 import Category from '../models/Category.js';
+import Subject from '../models/Subject.js';
 import { requireAuth, requireAdmin } from '../middleware/auth.js';
 
 const router = express.Router();
@@ -354,6 +355,40 @@ router.post('/categories', async (req, res) => {
     }
     const category = await Category.create({ schoolId, name });
     res.status(201).json({ category });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
+
+// List & Create Subjects (scoped to school)
+router.get('/subjects', async (req, res) => {
+  try {
+    const schoolFilter = req.user.schoolId ? { schoolId: req.user.schoolId } : {};
+    const [customSubs, qSubs] = await Promise.all([
+      Subject.find(schoolFilter).sort({ name: 1 }).lean(),
+      Question.distinct('subject', schoolFilter)
+    ]);
+    const defaults = ['Physics', 'Chemistry', 'Mathematics', 'Biology'];
+    const merged = Array.from(
+      new Set([...defaults, ...customSubs.map((s) => s.name), ...qSubs.filter(Boolean)])
+    );
+    res.json({ subjects: merged });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
+
+router.post('/subjects', async (req, res) => {
+  try {
+    const name = String(req.body?.name || '').trim();
+    if (!name) return res.status(400).json({ message: 'Subject name is required' });
+    const schoolId = req.user.schoolId || null;
+    const existing = await Subject.findOne({ schoolId, name: new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') });
+    if (existing) {
+      return res.status(200).json({ subject: existing, message: 'Subject already exists' });
+    }
+    const subject = await Subject.create({ schoolId, name });
+    res.status(201).json({ subject });
   } catch (err) {
     res.status(500).json({ message: err.message });
   }
@@ -959,7 +994,7 @@ router.post('/questions/import', async (req, res) => {
         return;
       }
       const subjRaw = String(raw.subject || raw.subjectName || 'Physics').trim();
-      const subject = VALID_SUBJECTS.find((s) => s.toLowerCase() === subjRaw.toLowerCase()) || 'Physics';
+      const subject = VALID_SUBJECTS.find((s) => s.toLowerCase() === subjRaw.toLowerCase()) || subjRaw || 'Physics';
       const qtRaw = String(raw.questionType || 'mcq_single').trim().toLowerCase();
       const questionType = VALID_TYPES.includes(qtRaw) ? qtRaw : 'mcq_single';
 

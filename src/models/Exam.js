@@ -8,7 +8,7 @@ const SectionSchema = new mongoose.Schema(
     subject: {
       type: String,
       required: true,
-      enum: ['Physics', 'Chemistry', 'Mathematics', 'Biology']
+      trim: true
     },
     questionType: {
       type: String,
