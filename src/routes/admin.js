@@ -1344,6 +1344,49 @@ router.post('/batches', async (req, res) => {
   }
 });
 
+router.put('/batches/:id', async (req, res) => {
+  try {
+    const schoolFilter = req.user.schoolId ? { schoolId: req.user.schoolId } : {};
+    const existing = await Batch.findOne({ _id: req.params.id, ...schoolFilter });
+    if (!existing) return res.status(404).json({ message: 'Batch not found' });
+
+    const { batchName, batchCode, targetExam, classLevel, description } = req.body || {};
+    const trimmedName = batchName !== undefined ? String(batchName).trim() : existing.batchName;
+    if (!trimmedName) return res.status(400).json({ message: 'Batch name is required' });
+
+    const oldName = existing.batchName;
+    existing.batchName = trimmedName;
+    if (batchCode !== undefined) {
+      const trimmedCode = String(batchCode).trim();
+      if (trimmedCode) existing.batchCode = trimmedCode;
+    }
+    if (targetExam !== undefined) existing.targetExam = targetExam;
+    if (classLevel !== undefined) existing.classLevel = classLevel;
+    if (description !== undefined) existing.description = description;
+
+    await existing.save();
+
+    if (oldName !== trimmedName) {
+      await Promise.all([
+        User.updateMany(
+          { role: 'student', batchName: oldName, ...schoolFilter },
+          { $set: { batchName: trimmedName } }
+        ),
+        Exam.updateMany(
+          { targetBatches: oldName, ...schoolFilter },
+          { $set: { 'targetBatches.$[el]': trimmedName } },
+          { arrayFilters: [{ el: oldName }] }
+        )
+      ]);
+    }
+
+    res.json({ batch: existing });
+  } catch (err) {
+    if (err.code === 11000) return res.status(409).json({ message: 'Batch name or code already exists' });
+    res.status(500).json({ message: err.message });
+  }
+});
+
 router.delete('/batches/:id', async (req, res) => {
   try {
     await Batch.findByIdAndDelete(req.params.id);
