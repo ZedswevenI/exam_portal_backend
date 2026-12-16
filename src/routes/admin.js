@@ -334,9 +334,8 @@ router.get('/categories', async (req, res) => {
       Category.find(schoolFilter).sort({ name: 1 }).lean(),
       Exam.distinct('examCategory', schoolFilter)
     ]);
-    const defaults = ['JEE Main', 'JEE Advanced', 'Practice'];
     const merged = Array.from(
-      new Set([...defaults, ...customCats.map((c) => c.name), ...examCats.filter(Boolean)])
+      new Set([...customCats.map((c) => c.name), ...examCats.filter(Boolean)])
     );
     res.json({ categories: merged });
   } catch (err) {
