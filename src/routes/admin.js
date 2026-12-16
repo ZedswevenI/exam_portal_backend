@@ -272,7 +272,7 @@ router.get('/overview', async (req, res) => {
     }
 
     // Batch performance summary
-    const batches = schoolBatches.length ? schoolBatches.map((b) => b.batchName) : ['XII JEE-A', 'XII JEE-B', 'XI JEE'];
+    const batches = schoolBatches.map((b) => b.batchName);
     const studentsList = await User.find({ role: 'student', ...schoolFilter }).lean();
     const batchPerformance = batches.map((batch) => {
       const batchStudents = studentsList.filter((s) => s.batchName === batch);
@@ -292,6 +292,13 @@ router.get('/overview', async (req, res) => {
       };
     });
 
+    const uniqueParticipants = new Set(
+      attempts.map((a) => a.studentId?._id?.toString() || a.studentId?.toString()).filter(Boolean)
+    ).size;
+    const participation = totalStudents > 0 && uniqueParticipants > 0
+      ? Math.min(100, Math.round((uniqueParticipants / totalStudents) * 100))
+      : 0;
+
     res.json({
       stats: {
         activeStudents: totalStudents,
@@ -299,7 +306,8 @@ router.get('/overview', async (req, res) => {
         totalExams: exams.length,
         activeExams: liveOrPublished,
         totalQuestions,
-        lastTestAverage
+        lastTestAverage,
+        participation
       },
       exams,
       batchPerformance,
@@ -1142,11 +1150,11 @@ router.post('/students', async (req, res) => {
       passwordHash,
       role: 'student',
       schoolId: req.user.schoolId || null,
-      schoolName: req.user.schoolName || 'Apex National Academy',
+      schoolName: req.user.schoolName || '',
       rollNo,
       classLevel: classLevel || 'Class 12',
-      preparingFor: Array.isArray(preparingFor) && preparingFor.length ? preparingFor : ['JEE Main'],
-      batchName: batchName || 'XII JEE-A',
+      preparingFor: Array.isArray(preparingFor) ? preparingFor : [],
+      batchName: batchName || '',
       approvalStatus: 'approved'
     });
     const { passwordHash: _ph, ...safe } = student.toObject();

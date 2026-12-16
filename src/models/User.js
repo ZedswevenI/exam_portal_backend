@@ -13,10 +13,10 @@ const UserSchema = new mongoose.Schema(
     // Student profile fields
     rollNo: { type: String, trim: true, default: '' },
     classLevel: { type: String, trim: true, default: 'Class 12' },
-    preparingFor: { type: [String], default: ['JEE Main'] },
-    examYear: { type: Number, default: 2027 },
-    batchName: { type: String, trim: true, default: 'XII JEE-A' },
-    schoolName: { type: String, trim: true, default: 'Apex Academy' },
+    preparingFor: { type: [String], default: [] },
+    examYear: { type: Number, default: new Date().getFullYear() + 1 },
+    batchName: { type: String, trim: true, default: '' },
+    schoolName: { type: String, trim: true, default: '' },
     approvalStatus: { type: String, enum: ['approved', 'pending', 'rejected'], default: 'approved' },
     lastSeenAt: { type: Date, default: null }
   },

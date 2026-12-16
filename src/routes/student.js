@@ -54,7 +54,7 @@ router.get('/dashboard', async (req, res) => {
         totalMarks: lastAttempt.totalMarks || ex?.totalMarks || 300,
         rank: lastAttempt.rank || 1,
         totalParticipants: totalParticipants || 1,
-        percentile: lastAttempt.percentile || 90,
+        percentile: lastAttempt.percentile ?? 0,
         accuracy: lastAttempt.accuracy || 0,
         sectionSummary: lastAttempt.sectionSummary || []
       };
