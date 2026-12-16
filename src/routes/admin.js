@@ -1364,4 +1364,72 @@ router.post('/students/:id/reject', async (req, res) => {
   }
 });
 
+// Admin User Management (scoped to school)
+router.get('/users', async (req, res) => {
+  try {
+    const filter = { role: 'admin' };
+    if (req.user.schoolId) filter.schoolId = req.user.schoolId;
+    const users = await User.find(filter).select('-passwordHash').sort({ createdAt: -1 }).lean();
+    res.json({ users });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
+
+router.post('/users', async (req, res) => {
+  try {
+    const { name, email, password, adminRole, allowedMenus } = req.body || {};
+    if (!name || !email) return res.status(400).json({ message: 'Name and email are required' });
+    const normEmail = String(email).trim().toLowerCase();
+    const exists = await User.findOne({ email: normEmail }).lean();
+    if (exists) return res.status(409).json({ message: 'Account with this email already exists' });
+
+    const passwordHash = await bcrypt.hash(password || 'Admin@123', 10);
+    const user = await User.create({
+      name: String(name).trim(),
+      email: normEmail,
+      passwordHash,
+      role: 'admin',
+      adminRole: adminRole || 'Exam Manager',
+      allowedMenus: Array.isArray(allowedMenus) ? allowedMenus : ['overview'],
+      schoolId: req.user.schoolId || null,
+      schoolName: req.user.schoolName || ''
+    });
+    const { passwordHash: _ph, ...safe } = user.toObject();
+    res.status(201).json({ user: safe });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
+
+router.put('/users/:id/menus', async (req, res) => {
+  try {
+    const filter = { _id: req.params.id, role: 'admin' };
+    if (req.user.schoolId) filter.schoolId = req.user.schoolId;
+    const { adminRole, allowedMenus } = req.body || {};
+    const update = {};
+    if (adminRole !== undefined) update.adminRole = adminRole;
+    if (Array.isArray(allowedMenus)) update.allowedMenus = allowedMenus;
+    const user = await User.findOneAndUpdate(filter, { $set: update }, { new: true }).select('-passwordHash');
+    if (!user) return res.status(404).json({ message: 'Admin user not found' });
+    res.json({ user });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
+
+router.delete('/users/:id', async (req, res) => {
+  try {
+    if (req.params.id === req.user._id.toString()) {
+      return res.status(400).json({ message: 'Cannot delete your own account' });
+    }
+    const filter = { _id: req.params.id, role: 'admin' };
+    if (req.user.schoolId) filter.schoolId = req.user.schoolId;
+    await User.findOneAndDelete(filter);
+    res.json({ message: 'Admin user deleted' });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
+
 export default router;
