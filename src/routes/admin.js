@@ -1210,6 +1210,8 @@ router.post('/students/import', async (req, res) => {
     let baseCount = await User.countDocuments({ role: 'student' });
     const created = [];
     const errors = [];
+    const ensuredBatches = new Set();
+    const schoolId = req.user.schoolId || null;
 
     for (let i = 0; i < students.length; i++) {
       const row = students[i] || {};
@@ -1230,18 +1232,33 @@ router.post('/students/import', async (req, res) => {
       const passwordHash = await bcrypt.hash(String(row.password || 'Student@123'), 10);
       const classSec = String(row['class-sec'] || row.classSec || row.classLevel || 'Class 12').trim();
 
+      if (classSec && !ensuredBatches.has(classSec)) {
+        ensuredBatches.add(classSec);
+        const existingBatch = await Batch.findOne({ schoolId, batchName: classSec }).lean();
+        if (!existingBatch) {
+          const code = classSec.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 8) || `B${Date.now().toString().slice(-4)}`;
+          await Batch.create({
+            schoolId,
+            batchName: classSec,
+            batchCode: code,
+            classLevel: classSec,
+            description: `Auto-created from student import (${classSec})`
+          }).catch(() => {});
+        }
+      }
+
       const doc = await User.create({
         name,
         email,
         mobile: String(row.mobile || '').trim(),
         passwordHash,
         role: 'student',
-        schoolId: req.user.schoolId || null,
+        schoolId,
         schoolName: req.user.schoolName || 'SPS school',
         rollNo,
         classLevel: classSec,
         preparingFor: [],
-        batchName: String(row.batchName || classSec || 'XII-A').trim(),
+        batchName: classSec,
         approvalStatus: 'approved'
       });
       const { passwordHash: _ph, ...safe } = doc.toObject();
