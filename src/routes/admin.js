@@ -1215,19 +1215,23 @@ router.post('/students/import', async (req, res) => {
     for (let i = 0; i < students.length; i++) {
       const row = students[i] || {};
       const name = String(row.name || '').trim();
-      const email = String(row.email || '').trim().toLowerCase();
-      if (!name || !email) {
-        errors.push(`Row ${i + 1}: name and email are required`);
-        continue;
-      }
-      const exists = await User.findOne({ email }).lean();
-      if (exists) {
-        errors.push(`Row ${i + 1}: ${email} already exists (skipped)`);
+      if (!name) {
+        errors.push(`Row ${i + 1}: name is required`);
         continue;
       }
 
       baseCount += 1;
       const rollNo = String(row.rollNo || row['roll no'] || row.roll_no || '').trim() || `ZN${new Date().getFullYear()}${String(baseCount).padStart(4, '0')}`;
+      const rawEmail = String(row.email || '').trim().toLowerCase();
+      const email = rawEmail || `${rollNo.toLowerCase().replace(/[^a-z0-9]/g, '') || 'student'}.${baseCount}@student.local`;
+
+      if (rawEmail) {
+        const exists = await User.findOne({ email: rawEmail }).lean();
+        if (exists) {
+          errors.push(`Row ${i + 1}: ${rawEmail} already exists (skipped)`);
+          continue;
+        }
+      }
       const passwordHash = await bcrypt.hash(String(row.password || 'Student@123'), 10);
       const classSec = String(row['class-sec'] || row.classSec || row.classLevel || 'Class 12').trim();
 
