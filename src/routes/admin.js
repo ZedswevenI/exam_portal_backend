@@ -509,7 +509,11 @@ router.get('/exams/:id', async (req, res) => {
 // Update exam
 router.put('/exams/:id', async (req, res) => {
   try {
-    const exam = await Exam.findByIdAndUpdate(req.params.id, req.body, { new: true });
+    const updateData = { ...(req.body || {}) };
+    if (updateData.password !== undefined) {
+      updateData.password = String(updateData.password || '').trim();
+    }
+    const exam = await Exam.findByIdAndUpdate(req.params.id, updateData, { new: true });
     if (!exam) return res.status(404).json({ message: 'Exam not found' });
     res.json({ exam });
   } catch (err) {
