@@ -1134,6 +1134,32 @@ router.post('/exams/:id/assign-questions', async (req, res) => {
   }
 });
 
+// Update Question
+router.put('/questions/:id', async (req, res) => {
+  try {
+    const schoolFilter = req.user.schoolId ? { schoolId: req.user.schoolId } : {};
+    const existing = await Question.findOne({ _id: req.params.id, ...schoolFilter });
+    if (!existing) return res.status(404).json({ message: 'Question not found' });
+
+    const payload = { ...(req.body || {}) };
+    delete payload._id;
+    delete payload.schoolId;
+    Object.assign(existing, payload);
+    await existing.save();
+
+    if (existing.examId) {
+      const allQs = await Question.find({ examId: existing.examId }).lean();
+      await Exam.findByIdAndUpdate(existing.examId, {
+        totalQuestions: allQs.length,
+        totalMarks: allQs.reduce((s, item) => s + Number(item.positiveMarks || 4), 0)
+      });
+    }
+    res.json({ question: existing });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
+
 // Delete Question
 router.delete('/questions/:id', async (req, res) => {
   try {
