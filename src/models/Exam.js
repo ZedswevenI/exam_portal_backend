@@ -49,7 +49,7 @@ const ExamSchema = new mongoose.Schema(
       enum: ['none', 'normal', 'scientific'],
       default: 'none'
     },
-    classNo: { type: Number, default: 12, min: 6, max: 13 },
+    classNo: { type: Number, default: 12, min: 5, max: 13 },
     description: { type: String, default: '' },
     instructions: {
       type: [String],

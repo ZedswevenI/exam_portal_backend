@@ -7,7 +7,7 @@ const BatchSchema = new mongoose.Schema(
     batchName: { type: String, required: true, trim: true },
     targetExam: {
       type: String,
-      enum: ['JEE Main', 'JEE Advanced', 'NEET', 'Foundation'],
+      required: true, trim: true,
       default: 'JEE Main'
     },
     classLevel: {

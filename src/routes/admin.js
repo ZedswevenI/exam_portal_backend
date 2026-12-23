@@ -1,3 +1,4 @@
+import { audience, validatePlacement, activeAttempt, validClass, normalizeClass, eligible } from '../assignments.js';
 import express from 'express';
 import bcrypt from 'bcryptjs';
 import Exam from '../models/Exam.js';
@@ -12,6 +13,26 @@ import { requireAuth, requireAdmin } from '../middleware/auth.js';
 const router = express.Router();
 router.use(requireAuth, requireAdmin);
 
+// Apply the same school boundary to every exam action, including monitoring.
+router.param('id', async (req, res, next, id) => {
+  if (!req.user.schoolId || !req.path.startsWith('/exams/')) return next();
+  try {
+    if (!await Exam.exists({ _id: id, schoolId: req.user.schoolId })) {
+      return res.status(404).json({ message: 'Exam not found' });
+    }
+    next();
+  } catch (err) {
+    next(err);
+  }
+});
+
+function scheduleError(values) {
+  const { scheduledStart: start, scheduledEnd: end, autoPublishAt: results } = values;
+  if ([start, end, results].some(v => v && !Number.isFinite(Date.parse(v)))) return 'Invalid schedule date';
+  if (start && end && new Date(end) <= new Date(start)) return 'End time must be after the start time';
+  if (results && (end || start) && new Date(results) < new Date(end || start)) return 'Results cannot be published before the exam finishes';
+}
+
 function hasSchoolAccess(doc, user) {
   if (!doc?.schoolId || !user?.schoolId) return true;
   return doc.schoolId.toString() === user.schoolId.toString();
@@ -20,7 +41,7 @@ function hasSchoolAccess(doc, user) {
 // Helper: evaluate an exam's attempts & compute ranks/percentiles
 export async function evaluateExamAttempts(examId, { includeInProgress = false } = {}) {
   const questions = await Question.find({ examId }).lean();
-  const statuses = includeInProgress ? ['submitted', 'evaluated', 'in_progress'] : ['submitted', 'evaluated'];
+  const statuses = includeInProgress ? ['submitted', 'evaluated', 'in_progress', 'paused'] : ['submitted', 'evaluated'];
   const attempts = await ExamAttempt.find({ examId, status: { $in: statuses } });
 
   for (const attempt of attempts) {
@@ -246,7 +267,7 @@ router.get('/overview', async (req, res) => {
       User.countDocuments({ role: 'student', approvalStatus: 'approved', ...schoolFilter }),
       User.countDocuments({ role: 'student', approvalStatus: 'pending', ...schoolFilter }),
       Exam.find(schoolFilter).sort({ createdAt: -1 }).lean(),
-      Question.countDocuments(qFilter),
+      Question.countDocuments({ ...qFilter, isBankQuestion: true }),
       Batch.find(schoolFilter).lean()
     ]);
     const examIds = exams.map((e) => e._id);
@@ -367,12 +388,13 @@ router.get('/overview', async (req, res) => {
 router.get('/categories', async (req, res) => {
   try {
     const schoolFilter = req.user.schoolId ? { schoolId: req.user.schoolId } : {};
-    const [customCats, examCats] = await Promise.all([
+    const [customCats, examCats, batchCats] = await Promise.all([
       Category.find(schoolFilter).sort({ name: 1 }).lean(),
-      Exam.distinct('examCategory', schoolFilter)
+      Exam.distinct('examCategory', schoolFilter),
+      Batch.distinct('targetExam', schoolFilter)
     ]);
     const merged = Array.from(
-      new Set([...customCats.map((c) => c.name), ...examCats.filter(Boolean)])
+      new Set(['JEE Main', 'JEE Advanced', 'NEET', 'Foundation', ...customCats.map((c) => c.name), ...examCats.filter(Boolean), ...batchCats.filter(Boolean)])
     );
     res.json({ categories: merged });
   } catch (err) {
@@ -481,6 +503,12 @@ router.post('/exams', async (req, res) => {
     if (!examName) {
       return res.status(400).json({ message: 'Exam name is required' });
     }
+    if (targetBatches?.length) {
+      const preview = await audience({ ...req.body, schoolId: req.user.schoolId });
+      if (preview.error) return res.status(400).json({ message: preview.error });
+    }
+    const error = scheduleError(req.body);
+    if (error) return res.status(400).json({ message: error });
     const code = (examCode || `EX-${Date.now().toString().slice(-6)}`).trim().toUpperCase();
     const normalizedSections = Array.isArray(sections) ? sections.map((s, idx) => ({
       sectionId: s.sectionId || `SEC-${idx + 1}`,
@@ -513,7 +541,7 @@ router.post('/exams', async (req, res) => {
       totalQuestions,
       totalMarks,
       targetBatches: Array.isArray(targetBatches) ? targetBatches : [],
-      scheduledStart: scheduledStart ? new Date(scheduledStart) : new Date(),
+      scheduledStart: scheduledStart ? new Date(scheduledStart) : null,
       scheduledEnd: scheduledEnd ? new Date(scheduledEnd) : null,
       autoPublishAt: autoPublishAt ? new Date(autoPublishAt) : null,
       instructions: Array.isArray(instructions) && instructions.length ? instructions : undefined,
@@ -546,11 +574,25 @@ router.get('/exams/:id', async (req, res) => {
 // Update exam
 router.put('/exams/:id', async (req, res) => {
   try {
-    const existing = await Exam.findById(req.params.id).select('schoolId').lean();
+    const existing = await Exam.findById(req.params.id).lean();
     if (!existing || !hasSchoolAccess(existing, req.user)) {
       return res.status(404).json({ message: 'Exam not found' });
     }
     const updateData = { ...(req.body || {}) };
+    delete updateData.schoolId;
+    delete updateData.status;
+    const changed = { ...existing, ...updateData };
+    if (existing.status !== 'draft' && (Number(changed.classNo) !== existing.classNo ||
+        changed.examCategory !== existing.examCategory ||
+        JSON.stringify(changed.targetBatches) !== JSON.stringify(existing.targetBatches))) {
+      return res.status(409).json({ message: 'Assignments are locked after publishing. Duplicate this exam for a different group.' });
+    }
+    if (changed.targetBatches?.length && existing.status === 'draft') {
+      const preview = await audience(changed);
+      if (preview.error) return res.status(400).json({ message: preview.error });
+    }
+    const error = scheduleError(changed);
+    if (error) return res.status(400).json({ message: error });
     if (updateData.password !== undefined) {
       updateData.password = String(updateData.password || '').trim();
     }
@@ -575,6 +617,13 @@ router.post('/exams/:id/duplicate', async (req, res) => {
       examCode: newCode,
       examName: `${orig.examName} (Copy)`,
       status: 'draft',
+      scheduledStart: null,
+      scheduledEnd: null,
+      autoPublishAt: null,
+      pausedAt: null,
+      previousStatusBeforePause: null,
+      disabledStudents: [],
+      removedStudents: [],
       publishedAt: null,
       resultPublishedAt: null,
       createdAt: undefined,
@@ -625,12 +674,37 @@ router.delete('/exams/:id', async (req, res) => {
 });
 
 // Lifecycle: Publish exam (makes it visible & live/scheduled for students)
+router.get('/exams/:id/audience', async (req, res) => {
+  try {
+    const exam = await Exam.findById(req.params.id).lean();
+    if (!exam) return res.status(404).json({ message: 'Exam not found' });
+    const preview = await audience(exam);
+    if (preview.error) return res.status(400).json({ message: preview.error });
+    const questions = await Question.find({ examId: exam._id }).select('positiveMarks').lean();
+    res.json({ students: preview.students, totalQuestions: questions.length,
+      totalMarks: questions.reduce((sum, q) => sum + (q.positiveMarks ?? 4), 0), exam });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
+
 router.post('/exams/:id/publish', async (req, res) => {
   try {
-    const { goLiveNow = true } = req.body || {};
+
     const exam = await Exam.findById(req.params.id);
     if (!exam) return res.status(404).json({ message: 'Exam not found' });
 
+    if (exam.status !== 'draft') return res.status(409).json({ message: 'Only draft exams can be published' });
+    if (exam.scheduledEnd && exam.scheduledEnd <= new Date()) return res.status(400).json({ message: 'Update the expired exam window before publishing' });
+    const preview = await audience(exam);
+    if (preview.error || !preview.students.length) {
+      return res.status(400).json({ message: preview.error || 'Assign approved students to the selected batches before publishing.' });
+    }
+    const reviewed = req.body?.reviewedIds;
+    if (reviewed && JSON.stringify([...reviewed].sort()) !== JSON.stringify(preview.students.map(s => String(s._id)).sort())) {
+      return res.status(409).json({ message: 'The roster changed. Reopen the preview and check the student list.' });
+    }
+    const goLiveNow = !exam.scheduledStart || exam.scheduledStart <= new Date();
     const qCount = await Question.countDocuments({ examId: exam._id });
     if (qCount === 0) {
       return res.status(400).json({ message: 'Add at least 1 question before publishing this exam' });
@@ -639,6 +713,7 @@ router.post('/exams/:id/publish', async (req, res) => {
     exam.totalQuestions = questions.length;
     exam.totalMarks = questions.reduce((s, q) => s + Number(q.positiveMarks || 4), 0);
     exam.status = goLiveNow ? 'live' : 'published';
+    if (goLiveNow) exam.scheduledStart = new Date();
     exam.publishedAt = new Date();
     await exam.save();
     res.json({ exam, message: goLiveNow ? 'Exam published and is now LIVE' : 'Exam published' });
@@ -670,6 +745,7 @@ router.post('/exams/:id/resume', async (req, res) => {
   try {
     const exam = await Exam.findById(req.params.id);
     if (!exam) return res.status(404).json({ message: 'Exam not found' });
+    if (exam.status !== 'paused') return res.status(409).json({ message: 'Only paused exams can resume' });
     exam.status = exam.previousStatusBeforePause && exam.previousStatusBeforePause !== 'paused'
       ? exam.previousStatusBeforePause
       : 'live';
@@ -687,9 +763,9 @@ router.post('/exams/:id/end', async (req, res) => {
   try {
     const exam = await Exam.findById(req.params.id);
     if (!exam) return res.status(404).json({ message: 'Exam not found' });
+    if (!['live', 'published', 'paused'].includes(exam.status)) return res.status(409).json({ message: 'This exam cannot be ended' });
     exam.status = 'ended';
     await exam.save();
-    await evaluateExamAttempts(exam._id);
     await evaluateExamAttempts(exam._id, { includeInProgress: true });
     res.json({ exam, message: 'Exam ended and attempts evaluated' });
   } catch (err) {
@@ -702,7 +778,7 @@ router.post('/exams/:id/publish-result', async (req, res) => {
   try {
     const exam = await Exam.findById(req.params.id);
     if (!exam) return res.status(404).json({ message: 'Exam not found' });
-    await evaluateExamAttempts(exam._id);
+    if (!['live','paused','ended'].includes(exam.status)) return res.status(409).json({ message: 'Results are not ready for publication' });
     await evaluateExamAttempts(exam._id, { includeInProgress: true });
     exam.status = 'result_published';
     exam.resultPublishedAt = new Date();
@@ -803,7 +879,7 @@ router.get('/exams/:id/monitor', async (req, res) => {
     if (!exam) return res.status(404).json({ message: 'Exam not found' });
 
     const [students, attempts] = await Promise.all([
-      User.find({ role: 'student', approvalStatus: 'approved' }).select('-passwordHash').sort({ name: 1 }).lean(),
+      User.find({ role: 'student', approvalStatus: 'approved', schoolId: exam.schoolId }).select('-passwordHash').sort({ name: 1 }).lean(),
       ExamAttempt.find({ examId: exam._id }).lean()
     ]);
 
@@ -812,10 +888,9 @@ router.get('/exams/:id/monitor', async (req, res) => {
     const removedSet = new Set((exam.removedStudents || []).map((id) => id.toString()));
     const onlineCutoff = Date.now() - 5 * 60 * 1000; // active within 5 mins
 
-    const targetSet = new Set(exam.targetBatches || []);
     const roster = students
       .filter((s) => !removedSet.has(s._id.toString()))
-      .filter((s) => targetSet.size === 0 || targetSet.has(s.batchName))
+      .filter(s => eligible(exam, s) || attemptMap.has(String(s._id)))
       .map((s) => {
         const sid = s._id.toString();
         const att = attemptMap.get(sid);
@@ -976,12 +1051,14 @@ router.post('/exams/:id/students/:studentId/force-submit', async (req, res) => {
 // Question Bank: List & Filter
 router.get('/questions', async (req, res) => {
   try {
-    const { subject, difficulty, examId, search, bankOnly } = req.query;
+    const { subject, difficulty, examId, bankOnly, questionType } = req.query;
+    const search = String(req.query.search || '').trim().slice(0, 150).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const filter = {};
     if (req.user.schoolId) {
       filter.$or = [{ schoolId: req.user.schoolId }, { schoolId: null }];
     }
     if (bankOnly === 'true') filter.isBankQuestion = true;
+    if (questionType) filter.questionType = questionType;
     if (subject) filter.subject = subject;
     if (difficulty) filter.difficulty = difficulty;
     if (examId) filter.examId = examId;
@@ -998,7 +1075,15 @@ router.get('/questions', async (req, res) => {
         filter.$or = searchOr;
       }
     }
-    const questions = await Question.find(filter).sort({ createdAt: -1 }).limit(200).lean();
+    const query = Question.find(filter).sort({ createdAt: -1, _id: -1 });
+    if (req.query.page) {
+      const size = Math.min(50, Math.max(1, parseInt(req.query.size, 10) || 10));
+      const total = await Question.countDocuments(filter);
+      const page = Math.max(1, Math.min(Math.ceil(total / size), parseInt(req.query.page, 10) || 1));
+      const questions = await query.skip((page - 1) * size).limit(size).lean();
+      return res.json({ questions, total, page });
+    }
+    const questions = await query.lean();
     res.json({ questions });
   } catch (err) {
     res.status(500).json({ message: err.message });
@@ -1231,7 +1316,10 @@ router.put('/questions/:id', async (req, res) => {
 // Delete Question
 router.delete('/questions/:id', async (req, res) => {
   try {
-    const q = await Question.findByIdAndDelete(req.params.id);
+    const filter = { _id: req.params.id };
+    if (req.user.schoolId) filter.schoolId = req.user.schoolId;
+    const q = await Question.findOneAndDelete(filter);
+    if (!q) return res.status(404).json({ message: 'Question not found in this school' });
     if (q?.examId) {
       const allQs = await Question.find({ examId: q.examId }).lean();
       await Exam.findByIdAndUpdate(q.examId, {
@@ -1267,6 +1355,8 @@ router.post('/students', async (req, res) => {
     const exists = await User.findOne({ email: normalizedEmail });
     if (exists) return res.status(409).json({ message: 'Student with this email already exists' });
 
+    const invalid = await validatePlacement(req.user.schoolId, classLevel || 'Class 12', preparingFor, batchName);
+    if (invalid) return res.status(400).json({ message: invalid });
     const passwordHash = await bcrypt.hash(password || 'Student@123', 10);
     const count = await User.countDocuments({ role: 'student' });
     const rollNo = `ZN${new Date().getFullYear()}${String(count + 1).padStart(4, '0')}`;
@@ -1303,7 +1393,7 @@ router.post('/students/import', async (req, res) => {
     let baseCount = await User.countDocuments({ role: 'student' });
     const created = [];
     const errors = [];
-    const ensuredBatches = new Set();
+    const ensuredBatches = new Map();
     const schoolId = req.user.schoolId || null;
 
     for (let i = 0; i < students.length; i++) {
@@ -1327,23 +1417,25 @@ router.post('/students/import', async (req, res) => {
         }
       }
       const passwordHash = await bcrypt.hash(String(row.password || 'Student@123'), 10);
-      const classSec = String(row['class-sec'] || row.classSec || row.classLevel || 'Class 12').trim();
-
-      if (classSec && !ensuredBatches.has(classSec)) {
-        ensuredBatches.add(classSec);
-        const existingBatch = await Batch.findOne({ schoolId, batchName: classSec }).lean();
-        if (!existingBatch) {
-          const code = classSec.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 8) || `B${Date.now().toString().slice(-4)}`;
-          await Batch.create({
-            schoolId,
-            batchName: classSec,
-            batchCode: code,
-            classLevel: classSec,
-            description: `Auto-created from student import (${classSec})`
-          }).catch(() => { });
-        }
+      const section = String(row['class-sec'] || row.classSec || '').trim();
+      const batchName = String(row.batchName || section || 'Unassigned').trim();
+      const level = normalizeClass(row.classLevel || section || 'Class 12');
+      const target = String(row.targetExam || 'JEE Main').trim();
+      if (!level || !target) {
+        errors.push('Row ' + (i + 1) + ': choose a valid class and target exam');
+        continue;
       }
-
+      if (batchName !== 'Unassigned') {
+        let batch = ensuredBatches.get(batchName) || await Batch.findOne({ schoolId, batchName }).lean();
+        if (!batch && section && !row.batchName) {
+          batch = await Batch.create({ schoolId, batchName, batchCode: batchName.replace(/\s+/g, '').toUpperCase(), classLevel: level, targetExam: target });
+        }
+        if (!batch?.isActive || batch.classLevel !== level || batch.targetExam !== target) {
+          errors.push('Row ' + (i + 1) + ': no matching batch for ' + level + ' and ' + target);
+          continue;
+        }
+        ensuredBatches.set(batchName, batch);
+      }
       const doc = await User.create({
         name,
         email,
@@ -1353,9 +1445,9 @@ router.post('/students/import', async (req, res) => {
         schoolId,
         schoolName: req.user.schoolName || 'SPS school',
         rollNo,
-        classLevel: classSec,
-        preparingFor: [],
-        batchName: classSec,
+        classLevel: level,
+        preparingFor: [target],
+        batchName,
         approvalStatus: 'approved'
       });
       const { passwordHash: _ph, ...safe } = doc.toObject();
@@ -1398,6 +1490,17 @@ router.put('/students/:id', async (req, res) => {
     if (name !== undefined) existing.name = String(name).trim();
     if (mobile !== undefined) existing.mobile = String(mobile).trim();
     if (rollNo !== undefined) existing.rollNo = String(rollNo).trim();
+    const nextBatch = batchName ?? existing.batchName;
+    const nextTargets = req.body.preparingFor ?? existing.preparingFor;
+    const invalid = await validatePlacement(req.user.schoolId, classLevel || existing.classLevel, nextTargets, nextBatch);
+    if (invalid) return res.status(400).json({ message: invalid });
+    if (nextBatch !== existing.batchName) {
+      if (await activeAttempt([existing._id])) return res.status(409).json({ message: 'Wait for the active exam to finish before moving this student.' });
+      if (existing.batchName && existing.batchName !== 'Unassigned' && req.body.previousBatch !== existing.batchName) {
+        return res.status(409).json({ message: 'Review the current batch before moving this student.' });
+      }
+    }
+    existing.preparingFor = nextTargets;
     if (classLevel !== undefined) existing.classLevel = String(classLevel).trim();
     if (batchName !== undefined) existing.batchName = String(batchName).trim();
     if (approvalStatus !== undefined && ['approved', 'pending', 'rejected'].includes(approvalStatus)) {
@@ -1442,6 +1545,11 @@ router.post('/batches', async (req, res) => {
   try {
     const { batchName, batchCode, targetExam, classLevel, description } = req.body || {};
     if (!batchName) return res.status(400).json({ message: 'Batch name is required' });
+    if (!validClass(classLevel || 'Class 12')) return res.status(400).json({ message: 'Choose a valid class.' });
+    if (!batchName.trim() || batchName.trim().toLowerCase() === 'unassigned' ||
+        await Batch.exists({ schoolId: req.user.schoolId, batchName: batchName.trim() })) {
+      return res.status(409).json({ message: 'Use a unique batch name other than Unassigned.' });
+    }
     const code = (batchCode || batchName.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 8) || `B${Date.now().toString().slice(-4)}`);
     const batch = await Batch.create({
       schoolId: req.user.schoolId || null,
@@ -1468,6 +1576,16 @@ router.put('/batches/:id', async (req, res) => {
     const trimmedName = batchName !== undefined ? String(batchName).trim() : existing.batchName;
     if (!trimmedName) return res.status(400).json({ message: 'Batch name is required' });
 
+    if (classLevel && !validClass(classLevel)) return res.status(400).json({ message: 'Choose a valid class.' });
+    if (trimmedName.toLowerCase() === 'unassigned' ||
+        await Batch.exists({ ...schoolFilter, batchName: trimmedName, _id: { $ne: existing._id } })) {
+      return res.status(409).json({ message: 'Choose a unique batch name.' });
+    }
+    const changedGroup = (classLevel && classLevel !== existing.classLevel) || (targetExam && targetExam !== existing.targetExam);
+    if (changedGroup && (await User.exists({ ...schoolFilter, role: 'student', batchName: existing.batchName }) ||
+        await Exam.exists({ ...schoolFilter, targetBatches: existing.batchName, status: { $ne: 'result_published' } }))) {
+      return res.status(409).json({ message: 'Move assigned students and reassign open exams before changing class or target exam.' });
+    }
     const oldName = existing.batchName;
     existing.batchName = trimmedName;
     if (batchCode !== undefined) {
@@ -1503,7 +1621,13 @@ router.put('/batches/:id', async (req, res) => {
 
 router.delete('/batches/:id', async (req, res) => {
   try {
-    await Batch.findByIdAndDelete(req.params.id);
+    const batch = await Batch.findOne({ _id: req.params.id, schoolId: req.user.schoolId });
+    if (!batch) return res.status(404).json({ message: 'Batch not found' });
+    const linked = await Exam.findOne({ schoolId: batch.schoolId, targetBatches: batch.batchName,
+      status: { $ne: 'result_published' } }).select('examName').lean();
+    if (linked) return res.status(409).json({ message: 'Batch is still used by ' + linked.examName + '. Reassign the draft or finish and publish its results first.' });
+    await User.updateMany({ schoolId: batch.schoolId, role: 'student', batchName: batch.batchName }, { $set: { batchName: 'Unassigned' } });
+    await batch.deleteOne();
     res.json({ message: 'Batch deleted' });
   } catch (err) {
     res.status(500).json({ message: err.message });
@@ -1512,21 +1636,38 @@ router.delete('/batches/:id', async (req, res) => {
 
 router.post('/batches/:id/map-students', async (req, res) => {
   try {
-    const { studentIds = [] } = req.body || {};
+    const { studentIds, transfers = [] } = req.body || {};
     const batch = await Batch.findById(req.params.id);
     if (!batch) return res.status(404).json({ message: 'Batch not found' });
 
-    // Unmap students previously in this batch who are not in studentIds
-    await User.updateMany(
-      { role: 'student', batchName: batch.batchName, _id: { $nin: studentIds } },
-      { $set: { batchName: 'Unassigned' } }
-    );
-    // Map selected students to this batch
-    if (studentIds.length > 0) {
-      await User.updateMany(
-        { role: 'student', _id: { $in: studentIds } },
-        { $set: { batchName: batch.batchName } }
-      );
+    if (req.user.schoolId && String(batch.schoolId) !== String(req.user.schoolId)) {
+      return res.status(404).json({ message: 'Batch not found' });
+    }
+    if (!Array.isArray(studentIds)) return res.status(400).json({ message: 'Invalid student list' });
+    const scope = { role: 'student', schoolId: batch.schoolId, approvalStatus: 'approved' };
+    if (req.body.previousIds) {
+      const current = await User.find({ ...scope, batchName: batch.batchName }).distinct('_id');
+      if (JSON.stringify(current.map(String).sort()) !== JSON.stringify([...req.body.previousIds].sort())) {
+        return res.status(409).json({ message: 'Batch members changed. Refresh the page and review the list again.' });
+      }
+    }
+    const selected = await User.find({ ...scope, _id: { $in: studentIds } }).lean();
+    if (selected.length !== studentIds.length || selected.some(s => s.classLevel !== batch.classLevel ||
+      (s.preparingFor?.length && !s.preparingFor.includes(batch.targetExam)))) {
+      return res.status(400).json({ message: 'Choose approved students in the same class and target exam.' });
+    }
+    const moving = selected.filter(s => s.batchName && s.batchName !== 'Unassigned' && s.batchName !== batch.batchName);
+    if (moving.some(s => !transfers.some(t => t.id === String(s._id) && t.from === s.batchName))) {
+      return res.status(409).json({ message: 'Review transfers before saving. Refresh if the roster changed.' });
+    }
+    const leaving = await User.find({ ...scope, batchName: batch.batchName, _id: { $nin: studentIds } }).distinct('_id');
+    if (await activeAttempt([...leaving, ...moving.map(s => s._id)])) {
+      return res.status(409).json({ message: 'Wait for students to finish active exams before moving them.' });
+    }
+    if (leaving.length) await User.updateMany({ ...scope, batchName: batch.batchName, _id: { $in: leaving } }, { $set: { batchName: 'Unassigned' } });
+    if (selected.length) {
+      await User.updateMany({ ...scope, _id: { $in: studentIds } },
+        { $set: { batchName: batch.batchName }, $addToSet: { preparingFor: batch.targetExam } });
     }
 
     res.json({ message: `Mapped ${studentIds.length} student(s) to ${batch.batchName}`, batch });
@@ -1539,8 +1680,17 @@ router.post('/students/:id/approve', async (req, res) => {
   try {
     const { batchName } = req.body || {};
     const update = { approvalStatus: 'approved' };
-    if (batchName) update.batchName = batchName;
-    const student = await User.findByIdAndUpdate(req.params.id, update, { new: true }).select('-passwordHash');
+    if (batchName) {
+      const student = await User.findOne({ _id: req.params.id, schoolId: req.user.schoolId, role: 'student' });
+      if (!student) return res.status(404).json({ message: 'Student not found' });
+      const invalid = await validatePlacement(req.user.schoolId, student.classLevel, student.preparingFor, batchName);
+      if (invalid) return res.status(400).json({ message: invalid });
+      update.batchName = batchName;
+    }
+    const filter = { _id: req.params.id, role: 'student' };
+    if (req.user.schoolId) filter.schoolId = req.user.schoolId;
+    const student = await User.findOneAndUpdate(filter, update, { new: true }).select('-passwordHash');
+    if (!student) return res.status(404).json({ message: 'Student not found' });
     res.json({ student });
   } catch (err) {
     res.status(500).json({ message: err.message });
@@ -1549,7 +1699,10 @@ router.post('/students/:id/approve', async (req, res) => {
 
 router.post('/students/:id/reject', async (req, res) => {
   try {
-    const student = await User.findByIdAndUpdate(req.params.id, { approvalStatus: 'rejected' }, { new: true }).select('-passwordHash');
+    const filter = { _id: req.params.id, role: 'student' };
+    if (req.user.schoolId) filter.schoolId = req.user.schoolId;
+    const student = await User.findOneAndUpdate(filter, { approvalStatus: 'rejected' }, { new: true }).select('-passwordHash');
+    if (!student) return res.status(404).json({ message: 'Student not found' });
     res.json({ student });
   } catch (err) {
     res.status(500).json({ message: err.message });

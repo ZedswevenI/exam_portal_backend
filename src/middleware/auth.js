@@ -5,8 +5,13 @@ import School from '../models/School.js';
 export async function attachSchoolBranding(userObj) {
   if (!userObj || !userObj.schoolId) return userObj;
   const school = await School.findById(userObj.schoolId)
-    .select('schoolCode schoolName displayName tagline logoUrl')
+    .select('schoolCode schoolName displayName tagline logoUrl isActive')
     .lean();
+  if (!school || school.isActive === false) {
+    const error = new Error('This school is inactive. Contact the school administrator.');
+    error.status = 403;
+    throw error;
+  }
   if (school) {
     userObj.schoolBranding = {
       schoolCode: school.schoolCode,
@@ -53,6 +58,7 @@ export async function requireAuth(req, res, next) {
     req.user = await attachSchoolBranding(user);
     next();
   } catch (err) {
+    if (err.status === 403) return res.status(403).json({ message: err.message });
     return res.status(401).json({ message: 'Invalid or expired token' });
   }
 }

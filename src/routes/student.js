@@ -1,3 +1,4 @@
+import { eligible as hasSchoolAccess } from '../assignments.js';
 import express from 'express';
 import Exam from '../models/Exam.js';
 import Question from '../models/Question.js';
@@ -7,11 +8,30 @@ import { requireAuth } from '../middleware/auth.js';
 import { evaluateExamAttempts } from './admin.js';
 
 const router = express.Router();
-router.use(requireAuth);
+router.use(requireAuth, (req, res, next) => {
+  if (req.user.role !== 'student' || !req.user.schoolId || req.user.approvalStatus !== 'approved') {
+    return res.status(403).json({ message: 'An approved school student account is required.' });
+  }
+  next();
+});
 
-function hasSchoolAccess(exam, user) {
-  if (!exam?.schoolId || !user?.schoolId) return true;
-  return exam.schoolId.toString() === user.schoolId.toString();
+function attemptSummary(exam, attempt) {
+  if (!attempt) return null;
+  const { status, submittedAt, timeRemainingSeconds, obtainedMarks, totalMarks } = attempt;
+  if (exam.status === 'result_published') return { status, submittedAt, obtainedMarks, totalMarks };
+  return { status: status === 'evaluated' ? 'submitted' : status, submittedAt, timeRemainingSeconds };
+}
+
+async function completedExams(user) {
+  const ids = await ExamAttempt.distinct('examId', { studentId: user._id, status: { $in: ['submitted', 'evaluated'] } });
+  return new Set(ids.map(String));
+}
+
+async function canReview(exam, user) {
+  if (!exam || String(exam.schoolId) !== String(user.schoolId)) return false;
+  return hasSchoolAccess(exam, user) || await ExamAttempt.exists({
+    studentId: user._id, examId: exam._id, status: { $in: ['submitted', 'evaluated'] }
+  });
 }
 
 // Student Home Dashboard (matches PDF Page 2)
@@ -21,12 +41,13 @@ router.get('/dashboard', async (req, res) => {
     if (req.user.schoolId) examFilter.schoolId = req.user.schoolId;
     const allExams = await Exam.find(examFilter).sort({ scheduledStart: -1, createdAt: -1 }).lean();
     const myIdStr = req.user._id.toString();
-    const myBatch = req.user.batchName;
+    const history = await completedExams(req.user);
     const exams = allExams
       .filter((e) => !(e.removedStudents || []).some((id) => id.toString() === myIdStr))
-      .filter((e) => !e.targetBatches?.length || !myBatch || e.targetBatches.includes(myBatch))
+      .filter(e => hasSchoolAccess(e, req.user) || history.has(String(e._id)))
       .map((e) => ({
         ...e,
+        password: undefined, disabledStudents: undefined, removedStudents: undefined,
         isDisabledForMe: (e.disabledStudents || []).some((id) => id.toString() === myIdStr)
       }));
     const myAttempts = await ExamAttempt.find({ studentId: req.user._id }).sort({ createdAt: -1 }).lean();
@@ -36,16 +57,18 @@ router.get('/dashboard', async (req, res) => {
     const eligible = exams.filter((e) => {
       const att = attemptMap.get(e._id.toString());
       const notSubmitted = !att || att.status === 'in_progress' || att.status === 'paused';
-      return ['live', 'published', 'paused'].includes(e.status) && notSubmitted;
+      return !e.isDisabledForMe && ['live', 'published', 'paused'].includes(e.status) && notSubmitted;
     });
     const nextTest =
+      eligible.find(e => e.status === 'live' && attemptMap.has(String(e._id))) ||
       eligible.find((e) => e.status === 'live') ||
       eligible.find((e) => e.status === 'paused') ||
-      eligible[0] ||
+      eligible.sort((a,b) => new Date(a.scheduledStart) - new Date(b.scheduledStart))[0] ||
       null;
 
-    // Last evaluated/submitted result
-    const lastAttempt = myAttempts.find((a) => ['submitted', 'evaluated'].includes(a.status));
+    const publishedIds = new Set(exams.filter(e => e.status === 'result_published').map(e => String(e._id)));
+    const publishedAttempts = myAttempts.filter(a => publishedIds.has(String(a.examId)));
+    const lastAttempt = publishedAttempts.find((a) => ['submitted', 'evaluated'].includes(a.status));
     let lastResult = null;
     if (lastAttempt) {
       const ex = exams.find((e) => e._id.toString() === lastAttempt.examId.toString());
@@ -68,11 +91,11 @@ router.get('/dashboard', async (req, res) => {
 
     // Compute focus topics (lowest accuracy topics across my attempts)
     const topicStats = new Map();
-    const qIds = myAttempts.flatMap((a) => a.answers.map((ans) => ans.questionId));
+    const qIds = publishedAttempts.flatMap((a) => a.answers.map((ans) => ans.questionId));
     if (qIds.length > 0) {
       const qDocs = await Question.find({ _id: { $in: qIds } }).select('topic chapter subject').lean();
       const qDocMap = new Map(qDocs.map((q) => [q._id.toString(), q]));
-      for (const att of myAttempts) {
+      for (const att of publishedAttempts) {
         for (const ans of att.answers) {
           if (ans.isSkipped) continue;
           const q = qDocMap.get(ans.questionId.toString());
@@ -93,12 +116,12 @@ router.get('/dashboard', async (req, res) => {
 
     res.json({
       student: req.user,
-      nextTest,
+      nextTest: nextTest && { ...nextTest, myAttempt: attemptSummary(nextTest, attemptMap.get(String(nextTest._id))) },
       lastResult,
       focusTopics,
       exams: exams.map((e) => ({
         ...e,
-        myAttempt: attemptMap.get(e._id.toString()) || null
+        myAttempt: attemptSummary(e, attemptMap.get(e._id.toString()))
       }))
     });
   } catch (err) {
@@ -113,12 +136,13 @@ router.get('/exams', async (req, res) => {
     if (req.user.schoolId) examFilter.schoolId = req.user.schoolId;
     const allExams = await Exam.find(examFilter).sort({ createdAt: -1 }).lean();
     const myIdStr = req.user._id.toString();
-    const myBatch = req.user.batchName;
+    const history = await completedExams(req.user);
     const exams = allExams
       .filter((e) => !(e.removedStudents || []).some((id) => id.toString() === myIdStr))
-      .filter((e) => !e.targetBatches?.length || !myBatch || e.targetBatches.includes(myBatch))
+      .filter(e => hasSchoolAccess(e, req.user) || history.has(String(e._id)))
       .map((e) => ({
         ...e,
+        password: undefined, disabledStudents: undefined, removedStudents: undefined,
         isDisabledForMe: (e.disabledStudents || []).some((id) => id.toString() === myIdStr)
       }));
     const attempts = await ExamAttempt.find({ studentId: req.user._id }).select('-answers -violations').lean();
@@ -126,7 +150,7 @@ router.get('/exams', async (req, res) => {
     res.json({
       exams: exams.map((e) => ({
         ...e,
-        myAttempt: attemptMap.get(e._id.toString()) || null
+        myAttempt: attemptSummary(e, attemptMap.get(e._id.toString()))
       }))
     });
   } catch (err) {
@@ -154,7 +178,7 @@ router.post('/exams/:id/start', async (req, res) => {
         message: 'This examination has been paused by the Administrator. Please wait until it is resumed.'
       });
     }
-    if (!['live', 'published'].includes(exam.status)) {
+    if (exam.status !== 'live' || (exam.scheduledEnd && exam.scheduledEnd <= new Date())) {
       return res.status(400).json({ message: `Exam is currently ${exam.status} and cannot be attempted.` });
     }
 
@@ -179,11 +203,11 @@ router.post('/exams/:id/start', async (req, res) => {
       }
     }
 
-    const { password: _pwd, ...safeExam } = exam;
+    const { password: _pwd, disabledStudents, removedStudents, ...safeExam } = exam;
 
     const questions = await Question.find({ examId: exam._id })
       .sort({ sortOrder: 1, createdAt: 1 })
-      .select('-correctAnswer -solutionText -options.isCorrect')
+      .select('-correctAnswer -solutionText -options.isCorrect -options.partialMark -numericMin -numericMax')
       .lean();
 
     if (!attempt) {
@@ -216,7 +240,12 @@ router.post('/exams/:id/start', async (req, res) => {
       }
     }
 
-    res.json({ exam: safeExam, questions, attempt });
+    res.json({ exam: safeExam, questions, attempt: {
+      ...attemptSummary(exam, attempt),
+      violationCount: attempt.violationCount,
+      answers: attempt.answers.map(({ questionId, selectedOptions, numericValue, markedForReview, visited, timeSpentSeconds }) =>
+        ({ questionId, selectedOptions, numericValue, markedForReview, visited, timeSpentSeconds }))
+    } });
   } catch (err) {
     res.status(500).json({ message: err.message });
   }
@@ -225,7 +254,7 @@ router.post('/exams/:id/start', async (req, res) => {
 // Save Answer & Sync Timer (also checks if admin paused the exam!)
 router.post('/exams/:id/answer', async (req, res) => {
   try {
-    const exam = await Exam.findById(req.params.id).select('status schoolId disabledStudents removedStudents').lean();
+    const exam = await Exam.findById(req.params.id).select('status schoolId disabledStudents removedStudents classNo examCategory targetBatches').lean();
     if (!exam || !hasSchoolAccess(exam, req.user)) return res.status(404).json({ message: 'Exam not found' });
 
     const myIdStr = req.user._id.toString();
@@ -331,6 +360,13 @@ router.get('/exams/:id/status', async (req, res) => {
 // Submit Exam
 router.post('/exams/:id/submit', async (req, res) => {
   try {
+    const exam = await Exam.findById(req.params.id).lean();
+    if (!exam || !hasSchoolAccess(exam, req.user)) return res.status(404).json({ message: 'Exam not found' });
+    if (exam.status === 'paused') return res.status(423).json({ message: 'Exam is paused' });
+    if (exam.status !== 'live') return res.status(409).json({ message: 'Exam is closed' });
+    if ([...(exam.disabledStudents || []), ...(exam.removedStudents || [])].some(id => String(id) === String(req.user._id))) {
+      return res.status(403).json({ message: 'Exam access disabled' });
+    }
     const { answers, timeRemainingSeconds } = req.body || {};
     const attempt = await ExamAttempt.findOne({ examId: req.params.id, studentId: req.user._id });
     if (!attempt) return res.status(404).json({ message: 'Attempt not found' });
@@ -340,6 +376,8 @@ router.post('/exams/:id/submit', async (req, res) => {
         message: 'Your exam is locked. Waiting for Administrator to resume.'
       });
     }
+
+    if (attempt.status !== 'in_progress') return res.status(409).json({ message: 'Already submitted' });
 
     if (Array.isArray(answers)) {
       const incomingMap = new Map(answers.map((a) => [String(a.questionId), a]));
@@ -365,8 +403,7 @@ router.post('/exams/:id/submit', async (req, res) => {
     await attempt.save();
 
     await evaluateExamAttempts(req.params.id);
-    const evaluated = await ExamAttempt.findById(attempt._id).lean();
-    res.json({ attempt: evaluated });
+    res.json({ attempt: { status: 'submitted', submittedAt: attempt.submittedAt } });
   } catch (err) {
     res.status(500).json({ message: err.message });
   }
@@ -376,11 +413,31 @@ router.post('/exams/:id/submit', async (req, res) => {
 router.get('/exams/:id/result', async (req, res) => {
   try {
     const exam = await Exam.findById(req.params.id).lean();
-    if (!exam || !hasSchoolAccess(exam, req.user)) return res.status(404).json({ message: 'Exam not found' });
+    if (!await canReview(exam, req.user)) return res.status(404).json({ message: 'Exam not found' });
 
+    delete exam.password;
+    delete exam.disabledStudents;
+    delete exam.removedStudents;
     const attemptDoc = await ExamAttempt.findOne({ examId: exam._id, studentId: req.user._id }).lean();
     if (!attemptDoc && exam.status !== 'result_published') {
       return res.status(404).json({ message: 'No attempt found for this exam' });
+    }
+    if (exam.status !== 'result_published') {
+      if (!['submitted', 'evaluated'].includes(attemptDoc.status)) {
+        return res.status(409).json({ message: 'Exam not submitted yet' });
+      }
+      const questions = await Question.find({ examId: exam._id })
+        .select('questionText subject options.key options.text passageText leftColumn rightColumn')
+        .sort({ sortOrder: 1, createdAt: 1 }).lean();
+      const byId = new Map(attemptDoc.answers.map(a => [String(a.questionId), a]));
+      return res.json({
+        pendingPublication: true,
+        examName: exam.examName,
+        responses: questions.map(q => {
+          const answer = byId.get(String(q._id));
+          return { ...q, selectedOptions: answer?.selectedOptions || [], numericValue: answer?.numericValue ?? '' };
+        })
+      });
     }
     const attempt = attemptDoc || {
       examId: exam._id,
@@ -487,34 +544,21 @@ router.get('/exams/:id/result', async (req, res) => {
   }
 });
 
-// Practice questions (PYQ / Topic-wise / Custom)
-router.get('/practice', async (req, res) => {
-  try {
-    const { subject, topic, difficulty, limit = 10 } = req.query;
-    const filter = {};
-    if (req.user.schoolId) filter.schoolId = req.user.schoolId;
-    if (subject) filter.subject = subject;
-    if (topic) filter.topic = { $regex: String(topic).slice(0, 100), $options: 'i' };
-    if (difficulty) filter.difficulty = difficulty;
-    const safeLimit = Math.min(50, Math.max(1, Number(limit) || 10));
-    const questions = await Question.find(filter).limit(safeLimit).lean();
-    res.json({ questions });
-  } catch (err) {
-    res.status(500).json({ message: err.message });
-  }
-});
-
 // Bookmarked questions for revision (subject-wise)
 router.get('/bookmarks', async (req, res) => {
   try {
     const bookmarks = await Bookmark.find({ studentId: req.user._id })
       .sort({ createdAt: -1 })
       .populate('questionId')
-      .populate('examId', 'examName examCode examCategory')
+      .populate({
+        path: 'examId',
+        match: { status: 'result_published', schoolId: req.user.schoolId },
+        select: 'examName examCode examCategory'
+      })
       .lean();
 
     const items = bookmarks
-      .filter((b) => b.questionId)
+      .filter(b => b.examId && b.questionId && String(b.questionId.examId) === String(b.examId._id))
       .map((b) => ({
         _id: b._id,
         bookmarkedAt: b.createdAt,
@@ -532,7 +576,7 @@ router.get('/bookmarks', async (req, res) => {
 // Toggle bookmark on a question
 router.post('/bookmarks/toggle', async (req, res) => {
   try {
-    const { questionId, examId } = req.body || {};
+    const { questionId } = req.body || {};
     if (!questionId) return res.status(400).json({ message: 'questionId is required' });
 
     const existing = await Bookmark.findOne({ studentId: req.user._id, questionId });
@@ -542,12 +586,15 @@ router.post('/bookmarks/toggle', async (req, res) => {
     }
 
     const q = await Question.findById(questionId).select('subject examId').lean();
-    if (!q) return res.status(404).json({ message: 'Question not found' });
+    const source = q?.examId && await Exam.findById(q.examId).lean();
+    if (!source || source.status !== 'result_published' || !await canReview(source, req.user)) {
+      return res.status(404).json({ message: 'Published question not found' });
+    }
 
     await Bookmark.create({
       studentId: req.user._id,
       questionId,
-      examId: examId || q.examId || null,
+      examId: q.examId,
       subject: q.subject || ''
     });
 

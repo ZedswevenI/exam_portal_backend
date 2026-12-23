@@ -47,7 +47,7 @@ function authRateLimit(req, res, next) {
       const { passwordHash, ...safeUser } = user.toObject();
       res.json({ token, user: await attachSchoolBranding(safeUser) });
     } catch (err) {
-      res.status(500).json({ message: err.message });
+      res.status(err.status === 403 ? 403 : 500).json({ message: err.message });
     }
   });
 
@@ -70,13 +70,16 @@ function authRateLimit(req, res, next) {
         if (!valid) {
           return res.status(401).json({ message: 'Invalid student credentials' });
         }
+        if (user.approvalStatus !== 'approved' || !user.schoolId) {
+          return res.status(403).json({ message: 'Your school must approve your account before you can sign in.' });
+        }
         user.lastSeenAt = new Date();
         await user.save();
         const token = signToken(user);
         const { passwordHash, ...safeUser } = user.toObject();
         res.json({ token, user: await attachSchoolBranding(safeUser) });
       } catch (err) {
-        res.status(500).json({ message: err.message });
+        res.status(err.status === 403 ? 403 : 500).json({ message: err.message });
       }
     });
 
@@ -92,13 +95,13 @@ function authRateLimit(req, res, next) {
           if (existing) {
             return res.status(409).json({ message: 'An account with this email already exists' });
           }
+          const schoolCode = String(req.body.schoolCode || '').trim().toUpperCase();
+          const school = await School.findOne({ isActive: true, ...(schoolCode ? { schoolCode } : { schoolName }) });
+          if (!school) return res.status(400).json({ message: 'Choose an active school.' });
           const passwordHash = await bcrypt.hash(password, 10);
           const count = await User.countDocuments({ role: 'student' });
           const rollNo = `ZN${new Date().getFullYear()}${String(count + 1).padStart(4, '0')}`;
-          const isNeet = Array.isArray(preparingFor) && preparingFor.includes('NEET') && !preparingFor.includes('JEE Main');
-          const batchName = classLevel === 'Class 11'
-            ? (isNeet ? 'XI NEET' : 'XI JEE')
-            : (isNeet ? 'XII NEET' : 'XII JEE-A');
+          const batchName = 'Unassigned';
 
           const user = await User.create({
             name: String(name).trim(),
@@ -111,14 +114,15 @@ function authRateLimit(req, res, next) {
             preparingFor: Array.isArray(preparingFor) && preparingFor.length ? preparingFor : ['JEE Main'],
             examYear: Number(examYear) || 2027,
             batchName,
-            schoolName: schoolName || 'CompeteEdu',
+            schoolId: school._id,
+            schoolName: school.schoolName,
             approvalStatus: 'approved'
           });
           const token = signToken(user);
           const { passwordHash: _ph, ...safeUser } = user.toObject();
           res.status(201).json({ token, user: await attachSchoolBranding(safeUser) });
         } catch (err) {
-          res.status(500).json({ message: err.message });
+          res.status(err.status === 403 ? 403 : 500).json({ message: err.message });
         }
       });
 
@@ -145,7 +149,7 @@ function authRateLimit(req, res, next) {
             }
           });
         } catch (err) {
-          res.status(500).json({ message: err.message });
+          res.status(err.status === 403 ? 403 : 500).json({ message: err.message });
         }
       });
 
