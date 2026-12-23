@@ -19,10 +19,19 @@ export async function attachSchoolBranding(userObj) {
   return userObj;
 }
 
+function getJwtSecret() {
+  const secret = process.env.JWT_SECRET;
+  if (secret) return secret;
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('JWT_SECRET environment variable must be set in production.');
+  }
+  return 'jee_neet_standalone_secret_2026_x9k2';
+}
+
 export function signToken(user) {
   return jwt.sign(
     { id: user._id.toString(), role: user.role, email: user.email },
-    process.env.JWT_SECRET || 'jee_neet_standalone_secret_2026_x9k2',
+    getJwtSecret(),
     { expiresIn: '7d' }
   );
 }
@@ -34,7 +43,7 @@ export async function requireAuth(req, res, next) {
     if (!token) {
       return res.status(401).json({ message: 'Authentication required' });
     }
-    const decoded = jwt.verify(token, process.env.JWT_SECRET || 'jee_neet_standalone_secret_2026_x9k2');
+    const decoded = jwt.verify(token, getJwtSecret());
     const user = await User.findById(decoded.id).select('-passwordHash').lean();
     if (!user) {
       return res.status(401).json({ message: 'User not found' });

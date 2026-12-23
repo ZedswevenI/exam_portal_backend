@@ -65,7 +65,7 @@ const ExamSchema = new mongoose.Schema(
     totalQuestions: { type: Number, default: 0 },
     totalMarks: { type: Number, default: 0 },
     sections: { type: [SectionSchema], default: [] },
-    targetBatches: { type: [String], default: ['XII JEE-A'] },
+    targetBatches: { type: [String], default: [] },
     scheduledStart: { type: Date, default: null },
     scheduledEnd: { type: Date, default: null },
     autoPublishAt: { type: Date, default: null },
