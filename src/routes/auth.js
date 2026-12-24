@@ -1,3 +1,4 @@
+import { verifyPassword } from '../passwordVerification.js';
 import mongoose from 'mongoose';
 import { createHash } from 'node:crypto';
 import express from 'express';
@@ -21,9 +22,15 @@ async function authRateLimit(req, res, next) {
   try {
     for (const [key, limit] of limits) {
       const _id = createHash('sha256').update(minute + ':' + key).digest('hex');
-      const row = await Window.findOneAndUpdate({ _id }, {
-        $inc: { count: 1 }, $setOnInsert: { expires: new Date((minute + 2) * 60000) }
-      }, { upsert: true, new: true }).lean();
+      const update = { $inc: { count: 1 }, $setOnInsert: { expires: new Date((minute + 2) * 60000) } };
+      const increment = upsert => Window.findOneAndUpdate({ _id }, update, { upsert, new: true }).lean();
+      let row;
+      try {
+        row = await increment(true);
+      } catch (err) {
+        if (err.code !== 11000) throw err;
+        row = await increment(false);
+      }
       if (row.count > limit) {
         res.set('Retry-After', String(60 - Math.floor(Date.now() / 1000) % 60));
         return res.status(429).json({ message: 'Too many authentication attempts. Please wait a minute.' });
@@ -47,7 +54,7 @@ async function authRateLimit(req, res, next) {
       if (!user) {
         return res.status(401).json({ message: 'Invalid admin credentials' });
       }
-      const valid = await bcrypt.compare(password, user.passwordHash);
+      const valid = await verifyPassword(password, user.passwordHash);
       if (!valid) {
         return res.status(401).json({ message: 'Invalid admin credentials' });
       }
@@ -55,7 +62,7 @@ async function authRateLimit(req, res, next) {
       const { passwordHash, ...safeUser } = user.toObject();
       res.json({ token, user: await attachSchoolBranding(safeUser) });
     } catch (err) {
-      res.status(err.status === 403 ? 403 : 500).json({ message: err.message });
+      res.status([403, 503].includes(err.status) ? err.status : 500).json({ message: err.message });
     }
   });
 
@@ -74,7 +81,7 @@ async function authRateLimit(req, res, next) {
         if (!user) {
           return res.status(401).json({ message: 'Invalid student credentials' });
         }
-        const valid = await bcrypt.compare(password, user.passwordHash);
+        const valid = await verifyPassword(password, user.passwordHash);
         if (!valid) {
           return res.status(401).json({ message: 'Invalid student credentials' });
         }
@@ -87,7 +94,7 @@ async function authRateLimit(req, res, next) {
         const { passwordHash, ...safeUser } = user.toObject();
         res.json({ token, user: await attachSchoolBranding(safeUser) });
       } catch (err) {
-        res.status(err.status === 403 ? 403 : 500).json({ message: err.message });
+        res.status([403, 503].includes(err.status) ? err.status : 500).json({ message: err.message });
       }
     });
 
@@ -129,7 +136,7 @@ async function authRateLimit(req, res, next) {
           const { passwordHash: _ph, ...safeUser } = user.toObject();
           res.status(201).json({ token, user: await attachSchoolBranding(safeUser) });
         } catch (err) {
-          res.status(err.status === 403 ? 403 : 500).json({ message: err.message });
+          res.status([403, 503].includes(err.status) ? err.status : 500).json({ message: err.message });
         }
       });
 
@@ -156,7 +163,7 @@ async function authRateLimit(req, res, next) {
             }
           });
         } catch (err) {
-          res.status(err.status === 403 ? 403 : 500).json({ message: err.message });
+          res.status([403, 503].includes(err.status) ? err.status : 500).json({ message: err.message });
         }
       });
 

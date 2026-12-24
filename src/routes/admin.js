@@ -515,7 +515,7 @@ router.post('/exams/:id/publish', writePaperByExam, async (req, res) => {
 });
 
 // Lifecycle: Pause exam
-router.post('/exams/:id/pause', async (req, res) => {
+router.post('/exams/:id/pause', writePaperByExam, async (req, res) => {
   try {
     const exam = await Exam.findById(req.params.id);
     if (!exam) return res.status(404).json({ message: 'Exam not found' });
@@ -533,7 +533,7 @@ router.post('/exams/:id/pause', async (req, res) => {
 });
 
 // Lifecycle: Resume exam
-router.post('/exams/:id/resume', async (req, res) => {
+router.post('/exams/:id/resume', writePaperByExam, async (req, res) => {
   try {
     const exam = await Exam.findById(req.params.id);
     if (!exam) return res.status(404).json({ message: 'Exam not found' });
@@ -551,14 +551,17 @@ router.post('/exams/:id/resume', async (req, res) => {
 });
 
 // Lifecycle: End exam
-router.post('/exams/:id/end', async (req, res) => {
+router.post('/exams/:id/end', writePaperByExam, async (req, res) => {
   try {
     const exam = await Exam.findById(req.params.id);
     if (!exam) return res.status(404).json({ message: 'Exam not found' });
     if (!['live', 'published', 'paused'].includes(exam.status)) return res.status(409).json({ message: 'This exam cannot be ended' });
     exam.status = 'ended';
+    exam.gradingPending = true;
     await exam.save();
     await evaluateExamAttempts(exam._id, { includeInProgress: true });
+    exam.gradingPending = false;
+    await exam.save();
     res.json({ exam, message: 'Exam ended and attempts evaluated' });
   } catch (err) {
     res.status(500).json({ message: err.message });
@@ -566,7 +569,7 @@ router.post('/exams/:id/end', async (req, res) => {
 });
 
 // Lifecycle: Publish Results
-router.post('/exams/:id/publish-result', async (req, res) => {
+router.post('/exams/:id/publish-result', writePaperByExam, async (req, res) => {
   try {
     const exam = await Exam.findById(req.params.id);
     if (!exam) return res.status(404).json({ message: 'Exam not found' });
@@ -577,6 +580,7 @@ router.post('/exams/:id/publish-result', async (req, res) => {
     }
     await evaluateExamAttempts(exam._id, { includeInProgress: true });
     exam.status = 'result_published';
+    exam.gradingPending = false;
     exam.resultPublishedAt = new Date();
     await exam.save();
     res.json({ exam, message: 'Results evaluated and published to students' });
@@ -690,8 +694,8 @@ router.get('/exams/:id/monitor', async (req, res) => {
           answeredCount: { $size: { $filter: {
             input: { $ifNull: ['$answers', []] }, as: 'a',
             cond: { $or: [
-              { $gt: [{ $size: { $ifNull: ['$a.selectedOptions', []] } }, 0] },
-              { $ne: [{ $trim: { input: { $ifNull: ['$a.numericValue', ''] } } }, ''] }
+              { $gt: [{ $size: { $ifNull: ['$$a.selectedOptions', []] } }, 0] },
+              { $ne: [{ $trim: { input: { $ifNull: ['$$a.numericValue', ''] } } }, ''] }
             ] }
           } } }
         } }

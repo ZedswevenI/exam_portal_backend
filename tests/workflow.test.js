@@ -143,7 +143,13 @@ test('school creation, scheduling, pause, resume, grading, publication and revis
   await request(play + '/submit', token, {}, 423);
   await request(manage + '/resume', admin, {});
   assert.equal((await request(play + '/start', token, {})).attempt.answers[0].numericValue, '60');
-  await request(play + '/submit', token, { answers: [answer] });
+  const round = (await request(play + '/status', token)).proctoringRound;
+  await request(play + '/answer', token, { answers: [answer], proctoringRound: round - 1 }, 409);
+  await request(play + '/answer', token, { answers: [{ ...answer, numericValue: '61' }], proctoringRound: round });
+  const monitor = await request(manage + '/monitor?page=1&size=1&filter=in_progress', admin);
+  assert.equal(monitor.roster[0].answeredCount, 1);
+  assert.equal(monitor.roster[0].studentId, student._id);
+  await request(play + '/submit', token, { answers: [answer], proctoringRound: round });
   await request(play + '/submit', token, {}, 409);
   assert.equal((await request(manage + '/results', admin)).attempts[0].obtainedMarks, 4);
   await request(manage + '/end', admin, {});

@@ -91,5 +91,6 @@ const ExamSchema = new mongoose.Schema(
 ExamSchema.index({ status: 1, scheduledStart: 1 });
 ExamSchema.index({ status: 1, scheduledEnd: 1 });
 ExamSchema.index({ status: 1, autoPublishAt: 1 });
+ExamSchema.index({ status: 1, gradingPending: 1 });
 
 export default mongoose.model('Exam', ExamSchema);

@@ -430,10 +430,10 @@ router.post('/exams/:id/submit', async (req, res) => {
       return res.status(409).json({ staleRound: true, message: 'Attempt state changed. Rechecking status.' });
     }
 
-    const update = { $set: { status: 'submitted', submittedAt: new Date() } };
+    const update = {};
     if (Array.isArray(answers)) {
       const incomingMap = new Map(answers.map((a) => [String(a.questionId), a]));
-      update.$set.answers = attempt.answers.map((existing) => {
+      update.$set = { answers: attempt.answers.map((existing) => {
         const inc = incomingMap.get(existing.questionId.toString());
         if (!inc) return existing;
         return {
@@ -444,13 +444,13 @@ router.post('/exams/:id/submit', async (req, res) => {
           visited: inc.visited ?? existing.visited,
           timeSpentSeconds: inc.timeSpentSeconds ?? existing.timeSpentSeconds
         };
-      });
+      }) };
     }
 
     if (Number.isFinite(timeRemainingSeconds)) {
       update.$min = { timeRemainingSeconds: Math.max(0, Math.floor(timeRemainingSeconds)) };
     }
-    update.$set = grade({ answers: update.$set.answers || attempt.answers }, await answerKey(exam._id));
+    update.$set = grade({ answers: update.$set?.answers || attempt.answers }, await answerKey(exam._id));
     const submitted = await ExamAttempt.findOneAndUpdate(
       { _id: attempt._id, status: 'in_progress', $expr: { $eq: [{ $ifNull: ['$proctoringRound', 0] }, round] } },
       update, { new: true }

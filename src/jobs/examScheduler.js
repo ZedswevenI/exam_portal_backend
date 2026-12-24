@@ -13,46 +13,45 @@ export async function runExamLifecycleTick() {
     if (!release) return;
     const now = new Date();
 
-    // 1. Auto-start published exams when scheduledStart is reached
-    const toStart = await Exam.find({
-      status: 'published',
-      scheduledStart: { $ne: null, $lte: now },
-      $or: [{ scheduledEnd: null }, { scheduledEnd: { $gt: now } }]
-    }).select('_id');
+    const candidates = await Exam.find({ $or: [
+      { status: 'published', scheduledStart: { $ne: null, $lte: now } },
+      { status: { $in: ['live', 'published'] }, scheduledEnd: { $ne: null, $lte: now } },
+      { status: { $in: ['live', 'paused', 'ended'] }, autoPublishAt: { $ne: null, $lte: now } },
+      { status: 'ended', gradingPending: true }
+    ] }).select('_id').lean();
 
-    if (toStart.length > 0) {
-      await Exam.updateMany(
-        { status: 'published', _id: { $in: toStart.map((e) => e._id) } },
-        { $set: { status: 'live', publishedAt: now } }
-      );
-    }
+    for (const { _id } of candidates) {
+      const unlock = await acquire('paper:' + _id);
+      if (!unlock) continue;
+      try {
+        const exam = await Exam.findById(_id);
+        if (!exam) continue;
+        const started = exam.scheduledStart && exam.scheduledStart <= now;
+        const ended = exam.scheduledEnd && exam.scheduledEnd <= now;
+        if (exam.status === 'published' && started && !ended) {
+          exam.status = 'live';
+          exam.publishedAt = now;
+          await exam.save();
+        }
 
-    // 2. Auto-end live/published exams when scheduledEnd has passed
-    await Exam.updateMany({
-      status: { $in: ['live', 'published'] },
-      scheduledEnd: { $ne: null, $lte: now }
-    }, { $set: { status: 'ended', gradingPending: true } });
-    // Keep unfinished work discoverable after a restart.
-    for (const ex of await Exam.find({ status: 'ended', gradingPending: true }).select('_id')) {
-      await evaluateExamAttempts(ex._id, { includeInProgress: true });
-      await Exam.updateOne({ _id: ex._id }, { $set: { gradingPending: false } });
-    }
+        const publish = ['live', 'paused', 'ended'].includes(exam.status)
+          && exam.autoPublishAt && exam.autoPublishAt <= now;
+        if (!publish && !(ended && ['live', 'published'].includes(exam.status))
+          && !(exam.status === 'ended' && exam.gradingPending)) continue;
 
-    // 3. Auto-publish results when autoPublishAt is reached
-    const toPublishResult = await Exam.find({
-      status: { $in: ['live', 'paused', 'ended'] },
-      autoPublishAt: { $ne: null, $lte: now }
-    }).select('_id');
-
-    for (const ex of toPublishResult) {
-      const closed = await Exam.updateOne({ _id: ex._id, status: { $in: ['live', 'paused', 'ended'] } },
-        { $set: { status: 'ended', gradingPending: true } });
-      if (!closed.matchedCount) continue;
-      await evaluateExamAttempts(ex._id, { includeInProgress: true });
-      await Exam.updateOne(
-        { _id: ex._id, status: 'ended' },
-        { $set: { status: 'result_published', gradingPending: false, resultPublishedAt: now } }
-      );
+        exam.status = 'ended';
+        exam.gradingPending = true;
+        await exam.save();
+        await evaluateExamAttempts(_id, { includeInProgress: true });
+        if (publish) {
+          exam.status = 'result_published';
+          exam.resultPublishedAt = now;
+        }
+        exam.gradingPending = false;
+        await exam.save();
+      } finally {
+        await unlock();
+      }
     }
   } catch (err) {
     console.error('[Scheduler Error]', err.message);
