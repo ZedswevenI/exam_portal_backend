@@ -22,4 +22,8 @@ const UserSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
+UserSchema.index({ mobile: 1, role: 1 });
+UserSchema.index({ rollNo: 1, role: 1 });
+UserSchema.index({ schoolId: 1, role: 1, name: 1 });
+
 export default mongoose.model('User', UserSchema);

@@ -6,6 +6,7 @@ import superAdminRoutes from './src/routes/superAdmin.js';
 import studentRoutes from './src/routes/student.js';
 
 const app = express();
+if (process.env.TRUSTED_PROXY_CIDRS) app.set('trust proxy', process.env.TRUSTED_PROXY_CIDRS.split(',').map(v => v.trim()));
 app.disable('x-powered-by');
 app.use((_req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');

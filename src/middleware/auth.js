@@ -54,7 +54,11 @@ export async function requireAuth(req, res, next) {
       return res.status(401).json({ message: 'User not found' });
     }
     // Track active logged-in presence
-    User.updateOne({ _id: user._id }, { $set: { lastSeenAt: new Date() } }).catch(() => {});
+    const cutoff = new Date(Date.now() - 30000);
+    if (!user.lastSeenAt || user.lastSeenAt < cutoff) {
+      User.updateOne({ _id: user._id, $or: [{ lastSeenAt: null }, { lastSeenAt: { $lt: cutoff } }] },
+        { $set: { lastSeenAt: new Date() } }).catch(() => {});
+    }
     req.user = await attachSchoolBranding(user);
     next();
   } catch (err) {

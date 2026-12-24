@@ -129,7 +129,16 @@ test('school creation, scheduling, pause, resume, grading, publication and revis
   assert.equal(resumed.proctoringRound, 1);
   assert.equal((await request(play + '/violation', token, { ...firstExit, eventId: 'late' })).violationCount, 2);
   await request(play + '/answer', token, { ...answer, numericValue: '0', proctoringRound: 0 }, 409);
-  assert.equal((await request(play + '/violation', token, { ...firstExit, eventId: 'exit-after-unlock', proctoringRound: 1 })).locked, false);
+  const afterUnlock = { ...firstExit, eventId: 'exit-after-unlock', proctoringRound: 1 };
+  assert.equal((await request(play + '/violation', token, afterUnlock)).locked, true);
+  assert.equal((await request(play + '/violation', token, afterUnlock)).violationCount, 3);
+  await request(play + '/answer', token, answer, 423);
+  await request(manage + '/students/' + student._id + '/unlock', admin, {});
+  assert.equal((await request(play + '/status', token)).proctoringRound, 2);
+  assert.equal((await request(play + '/violation', token, afterUnlock)).violationCount, 3);
+  const nextExit = { ...firstExit, eventId: 'exit-after-second-unlock', proctoringRound: 2 };
+  assert.equal((await request(play + '/violation', token, nextExit)).locked, true);
+  await request(manage + '/students/' + student._id + '/unlock', admin, {});
   await request(manage + '/pause', admin, {});
   await request(play + '/submit', token, {}, 423);
   await request(manage + '/resume', admin, {});

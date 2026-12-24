@@ -5,7 +5,18 @@ import Question from '../models/Question.js';
 import ExamAttempt from '../models/ExamAttempt.js';
 import Bookmark from '../models/Bookmark.js';
 import { requireAuth } from '../middleware/auth.js';
-import { evaluateExamAttempts } from './admin.js';
+import { grade, answerKey } from '../grading.js';
+
+// Coalesce concurrent starts without retaining papers between request waves.
+const paperReads = new Map();
+function studentPaper(examId) {
+  const key = String(examId);
+  if (!paperReads.has(key)) paperReads.set(key, Question.find({ examId })
+    .sort({ sortOrder: 1, createdAt: 1 })
+    .select('-correctAnswer -solutionText -options.isCorrect -options.partialMark -numericMin -numericMax')
+    .lean().exec().finally(() => paperReads.delete(key)));
+  return paperReads.get(key);
+}
 
 const router = express.Router();
 router.use(requireAuth, (req, res, next) => {
@@ -205,10 +216,7 @@ router.post('/exams/:id/start', async (req, res) => {
 
     const { password: _pwd, disabledStudents, removedStudents, ...safeExam } = exam;
 
-    const questions = await Question.find({ examId: exam._id })
-      .sort({ sortOrder: 1, createdAt: 1 })
-      .select('-correctAnswer -solutionText -options.isCorrect -options.partialMark -numericMin -numericMax')
-      .lean();
+    const questions = await studentPaper(exam._id);
 
     if (!attempt) {
       try {
@@ -277,8 +285,11 @@ router.post('/exams/:id/answer', async (req, res) => {
       return res.status(409).json({ ended: ['ended', 'result_published'].includes(exam.status), message: 'Exam is not live.' });
     }
 
-    const { questionId, selectedOptions, numericValue, markedForReview, visited, timeSpentSeconds, timeRemainingSeconds } = req.body || {};
-    const attempt = await ExamAttempt.findOne({ examId: req.params.id, studentId: req.user._id });
+    const { timeRemainingSeconds, answers } = req.body || {};
+    const changes = answers ?? (req.body?.questionId ? [req.body] : []);
+    if (!Array.isArray(changes)) return res.status(400).json({ message: 'Invalid answer batch.' });
+    const attempt = await ExamAttempt.findOne({ examId: req.params.id, studentId: req.user._id })
+      .select('status proctoringRound answers.questionId').lean();
     if (!attempt) return res.status(404).json({ message: 'Attempt not found' });
     if (attempt.status === 'paused') {
       return res.status(423).json({
@@ -294,15 +305,18 @@ router.post('/exams/:id/answer', async (req, res) => {
     }
 
     const set = {};
-    if (questionId) {
-      if (!attempt.answers.some(a => String(a.questionId) === questionId)) {
-        return res.status(400).json({ message: 'Question is not in this attempt.' });
-      }
-      if (Array.isArray(selectedOptions)) set['answers.$.selectedOptions'] = selectedOptions;
-      if (typeof numericValue === 'string') set['answers.$.numericValue'] = numericValue;
-      if (typeof markedForReview === 'boolean') set['answers.$.markedForReview'] = markedForReview;
-      if (typeof visited === 'boolean') set['answers.$.visited'] = visited;
-      if (Number.isFinite(timeSpentSeconds)) set['answers.$.timeSpentSeconds'] = Math.max(0, Math.floor(timeSpentSeconds));
+    const positions = new Map(attempt.answers.map((a, i) => [String(a.questionId), i]));
+    const guards = {};
+    for (const change of changes) {
+      const i = positions.get(change?.questionId);
+      if (i === undefined) return res.status(400).json({ message: 'Question is not in this attempt.' });
+      const prefix = 'answers.' + i + '.';
+      guards[prefix + 'questionId'] = change.questionId;
+      if (Array.isArray(change.selectedOptions)) set[prefix + 'selectedOptions'] = change.selectedOptions;
+      if (typeof change.numericValue === 'string') set[prefix + 'numericValue'] = change.numericValue;
+      if (typeof change.markedForReview === 'boolean') set[prefix + 'markedForReview'] = change.markedForReview;
+      if (typeof change.visited === 'boolean') set[prefix + 'visited'] = change.visited;
+      if (Number.isFinite(change.timeSpentSeconds)) set[prefix + 'timeSpentSeconds'] = Math.max(0, Math.floor(change.timeSpentSeconds));
     }
 
     const round = attempt.proctoringRound || 0;
@@ -310,7 +324,7 @@ router.post('/exams/:id/answer', async (req, res) => {
       return res.status(409).json({ staleRound: true, message: 'The attempt was resumed. Retrying with its current state.' });
     }
     const filter = { _id: attempt._id, status: 'in_progress', $expr: { $eq: [{ $ifNull: ['$proctoringRound', 0] }, round] } };
-    if (questionId) filter['answers.questionId'] = questionId;
+    Object.assign(filter, guards);
     const update = { $set: { ...set, updatedAt: new Date() } };
     if (Number.isFinite(timeRemainingSeconds)) update.$min = { timeRemainingSeconds: Math.max(0, Math.floor(timeRemainingSeconds)) };
     const saved = await ExamAttempt.updateOne(filter, update);
@@ -323,7 +337,7 @@ router.post('/exams/:id/answer', async (req, res) => {
 
 // Log proctoring violation / illegal move
 // tab_switch / window_blur -> lock immediately on 1st occurrence
-// fullscreen_exit -> 1st = warning, 2nd+ = lock exam until Admin resumes
+// Only the initial round allows one fullscreen or clipboard warning.
 router.post('/exams/:id/violation', async (req, res) => {
   try {
     const exam = await Exam.findById(req.params.id).lean();
@@ -344,7 +358,7 @@ router.post('/exams/:id/violation', async (req, res) => {
       event.eventId = eventId;
       filter['violations.eventId'] = { $ne: eventId };
     }
-    const isTabOrBlur = type === 'tab_switch' || type === 'window_blur';
+    const lockImmediately = round > 0 || type === 'tab_switch' || type === 'window_blur';
     filter.status = 'in_progress';
     filter.$expr = { $eq: [{ $ifNull: ['$proctoringRound', 0] }, round] };
     const updated = await ExamAttempt.findOneAndUpdate(filter, [
@@ -353,7 +367,7 @@ router.post('/exams/:id/violation', async (req, res) => {
         violationCount: { $add: [{ $ifNull: ['$violationCount', 0] }, 1] }
       } },
       { $set: { status: { $cond: [
-        isTabOrBlur || { $gte: [{ $subtract: ['$violationCount', { $ifNull: ['$violationBaseline', 0] }] }, 2] },
+        lockImmediately || { $gte: ['$violationCount', 2] },
         'paused', 'in_progress'
       ] } } }
     ], { new: true }).lean();
@@ -436,13 +450,13 @@ router.post('/exams/:id/submit', async (req, res) => {
     if (Number.isFinite(timeRemainingSeconds)) {
       update.$min = { timeRemainingSeconds: Math.max(0, Math.floor(timeRemainingSeconds)) };
     }
+    update.$set = grade({ answers: update.$set.answers || attempt.answers }, await answerKey(exam._id));
     const submitted = await ExamAttempt.findOneAndUpdate(
       { _id: attempt._id, status: 'in_progress', $expr: { $eq: [{ $ifNull: ['$proctoringRound', 0] }, round] } },
       update, { new: true }
-    );
+    ).select('submittedAt').lean();
     if (!submitted) return res.status(409).json({ staleRound: true, message: 'Attempt state changed. Rechecking status.' });
 
-    await evaluateExamAttempts(req.params.id);
     res.json({ attempt: { status: 'submitted', submittedAt: submitted.submittedAt } });
   } catch (err) {
     res.status(500).json({ message: err.message });

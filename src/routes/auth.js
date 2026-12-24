@@ -1,3 +1,5 @@
+import mongoose from 'mongoose';
+import { createHash } from 'node:crypto';
 import express from 'express';
 import bcrypt from 'bcryptjs';
 import User from '../models/User.js';
@@ -6,23 +8,29 @@ import { signToken, requireAuth, attachSchoolBranding } from '../middleware/auth
 
 const router = express.Router();
 
-// Lightweight in-memory rate limiter for auth endpoints (per IP)
-const authRateMap = new Map();
-function authRateLimit(req, res, next) {
-  const ip = req.ip || req.socket?.remoteAddress || 'unknown';
-  const now = Date.now();
-  const windowMs = 60 * 1000;
-  const maxAttempts = 30;
-  const entry = authRateMap.get(ip);
-  if (!entry || now - entry.start > windowMs) {
-    authRateMap.set(ip, { start: now, count: 1 });
-    return next();
-  }
-  entry.count += 1;
-  if (entry.count > maxAttempts) {
-    return res.status(429).json({ message: 'Too many authentication attempts. Please wait a minute.' });
-  }
-  next();
+const Window = mongoose.model('AuthWindow', new mongoose.Schema({
+  _id: String, count: Number, expires: { type: Date, expires: 0 }
+}));
+
+async function authRateLimit(req, res, next) {
+  const minute = Math.floor(Date.now() / 60000);
+  const student = req.path === '/student/login';
+  const account = String(req.body?.identifier || req.body?.email || '').trim().toLowerCase();
+  const limits = student ? [['campus:' + req.ip, 3000], ['student:' + account, 30]] :
+    [['other:' + req.ip, 30]];
+  try {
+    for (const [key, limit] of limits) {
+      const _id = createHash('sha256').update(minute + ':' + key).digest('hex');
+      const row = await Window.findOneAndUpdate({ _id }, {
+        $inc: { count: 1 }, $setOnInsert: { expires: new Date((minute + 2) * 60000) }
+      }, { upsert: true, new: true }).lean();
+      if (row.count > limit) {
+        res.set('Retry-After', String(60 - Math.floor(Date.now() / 1000) % 60));
+        return res.status(429).json({ message: 'Too many authentication attempts. Please wait a minute.' });
+      }
+    }
+    next();
+  } catch (err) { next(err); }
 }
 
 // Separate Admin Login

@@ -1,26 +1,26 @@
+import { acquire } from './lease.js';
 import { createHash, randomUUID } from 'node:crypto';
 import Exam from './models/Exam.js';
 import Question from './models/Question.js';
 
 export const lockedPaperMessage = 'This paper is locked after publication. Duplicate the exam to edit its questions.';
 
-const paperWrites = new Map();
-
-// Run draft writes and publication in order on the local API server.
 export function serializePaperWrite(getExamId) {
   return async (req, res, next) => {
     try {
       const examId = await getExamId(req);
       if (!examId) return next();
-      const key = String(examId);
-      const previous = paperWrites.get(key);
-      let release;
-      const current = new Promise(resolve => { release = resolve; });
-      paperWrites.set(key, current);
-      await previous;
+      let unlock;
+      for (let i = 0; i < 100 && !res.destroyed; i++) {
+        unlock = await acquire('paper:' + examId);
+        if (unlock) break;
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      if (!unlock) return res.status(409).json({ message: 'Paper is busy. Please retry.' });
       const done = () => {
-        if (paperWrites.get(key) === current) paperWrites.delete(key);
-        release();
+        res.off('finish', done);
+        res.off('close', done);
+        unlock().catch(err => console.error('Paper release failed', err.message));
       };
       if (res.destroyed) return done();
       res.once('finish', done);

@@ -12,7 +12,9 @@ export async function connectDB() {
     throw new Error('MongoDB connection URL is not configured. Set MONGO_URL (or MONGODB_URI).');
   }
 
-  await mongoose.connect(uri);
+  const maxPoolSize = Number(process.env.MONGO_MAX_POOL_SIZE || 100);
+  if (!Number.isSafeInteger(maxPoolSize) || maxPoolSize < 1) throw new Error('Invalid MONGO_MAX_POOL_SIZE');
+  await mongoose.connect(uri, { maxPoolSize, waitQueueTimeoutMS: 5000 });
   const safeUri = uri.replace(/\/\/([^:]+):([^@]+)@/, '//***:***@');
   console.log(`[DB] Connected to MongoDB: ${safeUri}`);
 }

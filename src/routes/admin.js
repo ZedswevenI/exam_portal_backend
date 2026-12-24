@@ -1,3 +1,4 @@
+import { answerKey, grade, assignRanks, rankOrder, evaluateExamAttempts } from '../grading.js';
 import { audience, validatePlacement, activeAttempt, validClass, normalizeClass, eligible } from '../assignments.js';
 import express from 'express';
 import bcrypt from 'bcryptjs';
@@ -43,225 +44,7 @@ function hasSchoolAccess(doc, user) {
   return doc.schoolId.toString() === user.schoolId.toString();
 }
 
-// Helper: evaluate an exam's attempts & compute ranks/percentiles
-export async function evaluateExamAttempts(examId, { includeInProgress = false } = {}) {
-  const questions = await Question.find({ examId }).lean();
-  const statuses = includeInProgress ? ['submitted', 'evaluated', 'in_progress', 'paused'] : ['submitted', 'evaluated'];
-  const attempts = await ExamAttempt.find({ examId, status: { $in: statuses } });
 
-  for (const attempt of attempts) {
-    let obtainedMarks = 0;
-    let totalMarks = 0;
-    let correctCount = 0;
-    let wrongCount = 0;
-    let skippedCount = 0;
-    let answeredCount = 0;
-    const secMap = new Map();
-
-    for (const q of questions) {
-      totalMarks += Number(q.positiveMarks || 4);
-      const secKey = q.sectionId || q.subject;
-      if (!secMap.has(secKey)) {
-        secMap.set(secKey, {
-          sectionId: secKey,
-          subject: q.subject,
-          totalQuestions: 0,
-          correctCount: 0,
-          wrongCount: 0,
-          skippedCount: 0,
-          totalMarks: 0,
-          obtainedMarks: 0,
-          timeSpentSeconds: 0
-        });
-      }
-      const s = secMap.get(secKey);
-      s.totalQuestions += 1;
-      s.totalMarks += Number(q.positiveMarks || 4);
-    }
-
-    const ansMap = new Map(attempt.answers.map((a) => [a.questionId.toString(), a]));
-    const updatedAnswers = [];
-
-    for (const q of questions) {
-      const qIdStr = q._id.toString();
-      const ans = ansMap.get(qIdStr) || {
-        questionId: q._id,
-        sectionId: q.sectionId || q.subject,
-        subject: q.subject,
-        selectedOptions: [],
-        numericValue: '',
-        markedForReview: false,
-        visited: false,
-        timeSpentSeconds: 0
-      };
-      const secKey = q.sectionId || q.subject;
-      const s = secMap.get(secKey);
-      s.timeSpentSeconds += Number(ans.timeSpentSeconds || 0);
-
-      let isSkipped = true;
-      let isCorrect = false;
-      let marksAwarded = 0;
-      const qt = q.questionType || 'mcq_single';
-
-      if (qt === 'numeric' || qt === 'integer') {
-        const val = String(ans.numericValue ?? '').trim();
-        if (val !== '') {
-          isSkipped = false;
-          answeredCount += 1;
-          const numVal = Number(val);
-          if (
-            qt === 'numeric' &&
-            q.numericMin !== null &&
-            q.numericMin !== undefined &&
-            q.numericMax !== null &&
-            q.numericMax !== undefined
-          ) {
-            isCorrect = Number.isFinite(numVal) && numVal >= Number(q.numericMin) && numVal <= Number(q.numericMax);
-          } else {
-            isCorrect = numVal === Number(q.correctAnswer) || val === String(q.correctAnswer).trim();
-          }
-          marksAwarded = isCorrect ? Number(q.positiveMarks || 4) : -Number(q.negativeMarks || 0);
-        }
-      } else if (qt === 'subjective') {
-        const val = String(ans.numericValue ?? '').trim();
-        if (val !== '') {
-          isSkipped = false;
-          answeredCount += 1;
-          const manuallyGraded = typeof ans.marksAwarded === 'number' && ans.isCorrect !== null;
-          isCorrect = manuallyGraded ? Boolean(ans.isCorrect) : true;
-          marksAwarded = manuallyGraded ? Number(ans.marksAwarded) : Number(ans.marksAwarded || 0);
-        }
-      } else if (qt === 'true_false') {
-        const selected = Array.isArray(ans.selectedOptions) ? ans.selectedOptions : [];
-        if (selected.length > 0) {
-          isSkipped = false;
-          answeredCount += 1;
-          isCorrect = String(selected[0]).toLowerCase() === String(q.correctAnswer).trim().toLowerCase();
-          marksAwarded = isCorrect ? Number(q.positiveMarks || 2) : -Number(q.negativeMarks || 0);
-        }
-      } else if (qt === 'matrix') {
-        const selected = Array.isArray(ans.selectedOptions) ? ans.selectedOptions : [];
-        if (selected.length > 0) {
-          isSkipped = false;
-          answeredCount += 1;
-          const targetPairs = String(q.correctAnswer || '')
-            .split(',')
-            .map((s) => s.trim().toUpperCase())
-            .filter(Boolean)
-            .sort();
-          const selPairs = selected.map((s) => String(s).trim().toUpperCase()).filter(Boolean).sort();
-          const exactMatch =
-            targetPairs.length === selPairs.length && targetPairs.every((p, i) => p === selPairs[i]);
-          if (exactMatch) {
-            isCorrect = true;
-            marksAwarded = Number(q.positiveMarks || 8);
-          } else if (q.hasPartialMarking) {
-            const wrongSelected = selPairs.some((p) => !targetPairs.includes(p));
-            if (wrongSelected) {
-              isCorrect = false;
-              marksAwarded = -Number(q.negativeMarks || 0);
-            } else {
-              isCorrect = false;
-              marksAwarded = selPairs.length * Number(q.partialMarkPerCorrect || 1);
-            }
-          } else {
-            isCorrect = false;
-            marksAwarded = -Number(q.negativeMarks || 0);
-          }
-        }
-      } else {
-        // mcq_single, mcq_multi, passage_qns
-        const selected = Array.isArray(ans.selectedOptions) ? ans.selectedOptions : [];
-        if (selected.length > 0) {
-          isSkipped = false;
-          answeredCount += 1;
-          const correctKeys = q.options.filter((o) => o.isCorrect).map((o) => o.key).sort();
-          const fallbackKeys = q.correctAnswer ? q.correctAnswer.split(',').map((k) => k.trim()).sort() : [];
-          const targetKeys = correctKeys.length ? correctKeys : fallbackKeys;
-          const selSorted = [...selected].sort();
-          const exactMatch =
-            targetKeys.length === selSorted.length && targetKeys.every((k, i) => k === selSorted[i]);
-
-          if (exactMatch) {
-            isCorrect = true;
-            marksAwarded = Number(q.positiveMarks || 4);
-          } else if (qt === 'mcq_multi' && q.hasPartialMarking) {
-            const hasWrong = selSorted.some((k) => !targetKeys.includes(k));
-            if (hasWrong) {
-              isCorrect = false;
-              marksAwarded = -Number(q.negativeMarks || 0);
-            } else {
-              isCorrect = false;
-              marksAwarded = selSorted.length * Number(q.partialMarkPerCorrect || 1);
-            }
-          } else {
-            isCorrect = false;
-            marksAwarded = -Number(q.negativeMarks || 0);
-          }
-        }
-      }
-
-      if (isSkipped) {
-        skippedCount += 1;
-        s.skippedCount += 1;
-      } else if (isCorrect) {
-        correctCount += 1;
-        s.correctCount += 1;
-      } else {
-        wrongCount += 1;
-        s.wrongCount += 1;
-      }
-
-      obtainedMarks += marksAwarded;
-      s.obtainedMarks += marksAwarded;
-
-      updatedAnswers.push({
-        ...ans.toObject ? ans.toObject() : ans,
-        isCorrect: isSkipped ? null : isCorrect,
-        isSkipped,
-        marksAwarded
-      });
-    }
-
-    attempt.answers = updatedAnswers;
-    attempt.totalQuestions = questions.length;
-    attempt.answeredCount = answeredCount;
-    attempt.correctCount = correctCount;
-    attempt.wrongCount = wrongCount;
-    attempt.skippedCount = skippedCount;
-    attempt.totalMarks = totalMarks;
-    attempt.obtainedMarks = obtainedMarks;
-    attempt.accuracy = answeredCount > 0 ? Math.round((correctCount / answeredCount) * 100) : 0;
-    attempt.sectionSummary = Array.from(secMap.values());
-    attempt.status = 'evaluated';
-    if (!attempt.submittedAt) attempt.submittedAt = new Date();
-    await attempt.save();
-  }
-
-  // Compute Ranks & Percentiles in a single bulkWrite
-  const ranked = await ExamAttempt.find({ examId, status: { $in: ['submitted', 'evaluated'] } })
-    .select('_id obtainedMarks totalTimeSpentSeconds')
-    .sort({ obtainedMarks: -1, totalTimeSpentSeconds: 1 })
-    .lean();
-  const totalParticipants = ranked.length;
-  if (totalParticipants > 0) {
-    const bulkOps = ranked.map((a, i) => ({
-      updateOne: {
-        filter: { _id: a._id },
-        update: {
-          $set: {
-            rank: i + 1,
-            percentile:
-              totalParticipants > 1
-                ? Number((((totalParticipants - 1 - i) / (totalParticipants - 1)) * 100).toFixed(1))
-                : 100
-          }
-        }
-      }
-    }));
-    await ExamAttempt.bulkWrite(bulkOps);
-  }
-}
 
 // Admin Overview Dashboard (scoped to school)
 router.get('/overview', async (req, res) => {
@@ -788,6 +571,10 @@ router.post('/exams/:id/publish-result', async (req, res) => {
     const exam = await Exam.findById(req.params.id);
     if (!exam) return res.status(404).json({ message: 'Exam not found' });
     if (!['live','paused','ended'].includes(exam.status)) return res.status(409).json({ message: 'Results are not ready for publication' });
+    if (exam.status !== 'ended') {
+      exam.status = 'ended';
+      await exam.save();
+    }
     await evaluateExamAttempts(exam._id, { includeInProgress: true });
     exam.status = 'result_published';
     exam.resultPublishedAt = new Date();
@@ -805,8 +592,9 @@ router.get('/exams/:id/results', async (req, res) => {
     if (!exam) return res.status(404).json({ message: 'Exam not found' });
     const attempts = await ExamAttempt.find({ examId: exam._id })
       .populate('studentId', 'name email rollNo batchName')
-      .sort({ obtainedMarks: -1 })
+      .sort(rankOrder)
       .lean();
+    assignRanks(attempts);
     res.json({ exam, attempts });
   } catch (err) {
     res.status(500).json({ message: err.message });
@@ -829,8 +617,12 @@ router.get('/exams/:id/students/:studentId/result', async (req, res) => {
 
     const allAttempts = await ExamAttempt.find({ examId: exam._id, status: { $in: ['submitted', 'evaluated'] } })
       .populate('studentId', 'name rollNo batchName classLevel')
-      .sort({ obtainedMarks: -1 })
+      .select('-answers -violations')
+      .sort(rankOrder)
       .lean();
+    assignRanks(allAttempts);
+    const own = allAttempts.find(a => String(a._id) === String(attempt._id));
+    if (own) Object.assign(attempt, { rank: own.rank, percentile: own.percentile });
 
     const leaderboard = allAttempts.map((a, idx) => ({
       rank: a.rank || idx + 1,
@@ -888,8 +680,22 @@ router.get('/exams/:id/monitor', async (req, res) => {
     if (!exam) return res.status(404).json({ message: 'Exam not found' });
 
     const [students, attempts] = await Promise.all([
-      User.find({ role: 'student', schoolId: exam.schoolId }).select('-passwordHash -approvalStatus').sort({ name: 1 }).lean(),
-      ExamAttempt.find({ examId: exam._id }).lean()
+      User.find({ role: 'student', schoolId: exam.schoolId })
+        .select('schoolId classLevel preparingFor batchName name email rollNo lastSeenAt').sort({ name: 1, _id: 1 }).lean(),
+      ExamAttempt.aggregate([
+        { $match: { examId: exam._id } },
+        { $project: {
+          studentId: 1, status: 1, totalQuestions: 1, timeRemainingSeconds: 1, obtainedMarks: 1,
+          accuracy: 1, submittedByAdmin: 1, violationCount: 1, violations: 1, startedAt: 1, submittedAt: 1,
+          answeredCount: { $size: { $filter: {
+            input: { $ifNull: ['$answers', []] }, as: 'a',
+            cond: { $or: [
+              { $gt: [{ $size: { $ifNull: ['$a.selectedOptions', []] } }, 0] },
+              { $ne: [{ $trim: { input: { $ifNull: ['$a.numericValue', ''] } } }, ''] }
+            ] }
+          } } }
+        } }
+      ])
     ]);
 
     const attemptMap = new Map(attempts.map((a) => [a.studentId.toString(), a]));
@@ -915,11 +721,7 @@ router.get('/exams/:id/monitor', async (req, res) => {
           else examState = 'in_progress';
         }
 
-        const answeredCount = att
-          ? (att.answers || []).filter(
-            (a) => (a.selectedOptions && a.selectedOptions.length > 0) || String(a.numericValue || '').trim() !== ''
-          ).length
-          : 0;
+        const answeredCount = att?.answeredCount || 0;
 
         return {
           studentId: s._id,
@@ -964,7 +766,21 @@ router.get('/exams/:id/monitor', async (req, res) => {
       totalStudents: roster.length
     };
 
-    res.json({ exam, isLiveMode, summary, roster });
+    if (!req.query.page) return res.json({ exam, isLiveMode, summary, roster });
+    const filtered = roster.filter(r => {
+      switch (req.query.filter) {
+        case 'logged_in_not_started': return r.examState === 'not_started' && r.isLoggedIn;
+        case 'written': return r.examState === 'submitted';
+        case 'not_written': return ['not_started', 'disabled'].includes(r.examState);
+        case 'illegal': return r.violationCount > 0;
+        case 'submitted': case 'in_progress': case 'disabled': return r.examState === req.query.filter;
+        default: return true;
+      }
+    });
+    const size = Math.max(1, Math.min(50, parseInt(req.query.size, 10) || 25));
+    const page = Math.max(1, Math.min(Math.ceil(filtered.length / size), parseInt(req.query.page, 10) || 1));
+    const offset = (page - 1) * size;
+    res.json({ exam, isLiveMode, summary, page, total: filtered.length, roster: filtered.slice(offset, offset + size) });
   } catch (err) {
     res.status(500).json({ message: err.message });
   }
@@ -1007,7 +823,6 @@ router.post('/exams/:id/students/:studentId/unlock', async (req, res) => {
       { examId: req.params.id, studentId: req.params.studentId, status: 'paused' },
       [{ $set: {
         status: 'in_progress',
-        violationBaseline: { $ifNull: ['$violationCount', 0] },
         proctoringRound: { $add: [{ $ifNull: ['$proctoringRound', 0] }, 1] }
       } }],
       { new: true }
@@ -1048,13 +863,11 @@ router.post('/exams/:id/students/:studentId/force-submit', async (req, res) => {
     if (['submitted', 'evaluated'].includes(attempt.status)) {
       return res.status(400).json({ message: 'Attempt is already submitted' });
     }
-    attempt.status = 'submitted';
-    attempt.submittedAt = new Date();
-    attempt.submittedByAdmin = true;
-    await attempt.save();
-
-    await evaluateExamAttempts(req.params.id);
-    const evaluated = await ExamAttempt.findById(attempt._id).lean();
+    const evaluated = await ExamAttempt.findOneAndUpdate(
+      { _id: attempt._id, status: attempt.status, updatedAt: attempt.updatedAt },
+      { $set: { ...grade(attempt, await answerKey(req.params.id)), submittedByAdmin: true } },
+      { new: true }).lean();
+    if (!evaluated) return res.status(409).json({ message: 'Attempt changed. Refresh and retry.' });
     res.json({ message: 'Student exam auto-submitted and evaluated', attempt: evaluated });
   } catch (err) {
     res.status(500).json({ message: err.message });
@@ -1762,7 +1575,7 @@ router.put('/exams/:examId/attempts/:attemptId/grade', async (req, res) => {
     ans.isSkipped = false;
     await attempt.save();
 
-    await evaluateExamAttempts(req.params.examId);
+    await evaluateExamAttempts(req.params.examId, { attemptId: attempt._id });
     const updated = await ExamAttempt.findById(attempt._id).lean();
     res.json({ attempt: updated });
   } catch (err) {

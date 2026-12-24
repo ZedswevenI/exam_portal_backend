@@ -78,6 +78,7 @@ const ExamSchema = new mongoose.Schema(
     previousStatusBeforePause: { type: String, default: null },
     pausedAt: { type: Date, default: null },
     publishedAt: { type: Date, default: null },
+    gradingPending: { type: Boolean, default: false },
     resultPublishedAt: { type: Date, default: null },
     disabledStudents: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
     removedStudents: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
@@ -86,5 +87,9 @@ const ExamSchema = new mongoose.Schema(
   },
   { timestamps: true }
 );
+
+ExamSchema.index({ status: 1, scheduledStart: 1 });
+ExamSchema.index({ status: 1, scheduledEnd: 1 });
+ExamSchema.index({ status: 1, autoPublishAt: 1 });
 
 export default mongoose.model('Exam', ExamSchema);

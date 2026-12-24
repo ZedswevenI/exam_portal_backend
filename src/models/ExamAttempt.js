@@ -58,7 +58,6 @@ const ExamAttemptSchema = new mongoose.Schema(
     rank: { type: Number, default: null },
     submittedByAdmin: { type: Boolean, default: false },
     violationCount: { type: Number, default: 0 },
-    violationBaseline: { type: Number, default: 0 },
     proctoringRound: { type: Number, default: 0 },
     violations: {
       type: [
@@ -77,5 +76,7 @@ const ExamAttemptSchema = new mongoose.Schema(
 );
 
 ExamAttemptSchema.index({ examId: 1, studentId: 1 }, { unique: true });
+
+ExamAttemptSchema.index({ examId: 1, status: 1, obtainedMarks: -1, totalTimeSpentSeconds: 1, _id: 1 });
 
 export default mongoose.model('ExamAttempt', ExamAttemptSchema);
