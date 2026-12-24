@@ -49,7 +49,7 @@ export async function requireAuth(req, res, next) {
       return res.status(401).json({ message: 'Authentication required' });
     }
     const decoded = jwt.verify(token, getJwtSecret());
-    const user = await User.findById(decoded.id).select('-passwordHash').lean();
+    const user = await User.findById(decoded.id).select('-passwordHash -approvalStatus').lean();
     if (!user) {
       return res.status(401).json({ message: 'User not found' });
     }

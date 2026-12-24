@@ -62,7 +62,7 @@ function authRateLimit(req, res, next) {
         const user = await User.findOne({
           role: 'student',
           $or: [{ email: loginId }, { mobile: loginId }, { rollNo: loginId.toUpperCase() }]
-        });
+        }).select('-approvalStatus');
         if (!user) {
           return res.status(401).json({ message: 'Invalid student credentials' });
         }
@@ -70,8 +70,8 @@ function authRateLimit(req, res, next) {
         if (!valid) {
           return res.status(401).json({ message: 'Invalid student credentials' });
         }
-        if (user.approvalStatus !== 'approved' || !user.schoolId) {
-          return res.status(403).json({ message: 'Your school must approve your account before you can sign in.' });
+        if (!user.schoolId) {
+          return res.status(403).json({ message: 'Your account must be linked to an active school. Contact your school administrator.' });
         }
         user.lastSeenAt = new Date();
         await user.save();
@@ -115,8 +115,7 @@ function authRateLimit(req, res, next) {
             examYear: Number(examYear) || 2027,
             batchName,
             schoolId: school._id,
-            schoolName: school.schoolName,
-            approvalStatus: 'approved'
+            schoolName: school.schoolName
           });
           const token = signToken(user);
           const { passwordHash: _ph, ...safeUser } = user.toObject();

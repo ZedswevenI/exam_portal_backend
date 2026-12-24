@@ -8,7 +8,7 @@ import Question from '../src/models/Question.js';
 import { signToken } from '../src/middleware/auth.js';
 
 async function client(t, role) {
-  const user = { _id: '507f1f77bcf86cd799439011', role, approvalStatus: 'approved', schoolId: '507f1f77bcf86cd799439012', email: 'fixture@example.test' };
+  const user = { _id: '507f1f77bcf86cd799439011', role, schoolId: '507f1f77bcf86cd799439012', email: 'fixture@example.test' };
   t.mock.method(School, 'findById', () => ({ select: () => ({ lean: async () => ({ isActive: true }) }) }));
   t.mock.method(User, 'findById', () => ({ select: () => ({ lean: async () => user }) }));
   t.mock.method(User, 'updateOne', async () => ({}));

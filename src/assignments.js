@@ -26,7 +26,6 @@ export async function validatePlacement(schoolId, level, targets, name) {
 
 export function eligible(exam, student) {
   return String(exam.schoolId) === String(student.schoolId) &&
-    student.approvalStatus === 'approved' &&
     student.classLevel === className(exam.classNo) &&
     (!student.preparingFor?.length || student.preparingFor.includes(exam.examCategory)) &&
     !!exam.targetBatches?.includes(student.batchName) &&
@@ -43,7 +42,7 @@ export async function audience(exam) {
   }).lean();
   if (batches.length !== names.length) return { error: 'Select active batches matching the class and exam category.' };
   const students = await User.find({
-    schoolId: exam.schoolId, role: 'student', approvalStatus: 'approved', classLevel,
+    schoolId: exam.schoolId, role: 'student', classLevel,
     batchName: { $in: names }, _id: { $nin: [...(exam.disabledStudents || []), ...(exam.removedStudents || [])] }
   }).select('name rollNo batchName preparingFor').sort({ batchName: 1, name: 1 }).lean();
   return { students: students.filter(s => !s.preparingFor?.length || s.preparingFor.includes(exam.examCategory || 'JEE Main')) };

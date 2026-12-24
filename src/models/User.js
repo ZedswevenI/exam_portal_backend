@@ -17,7 +17,6 @@ const UserSchema = new mongoose.Schema(
     examYear: { type: Number, default: new Date().getFullYear() + 1 },
     batchName: { type: String, trim: true, default: '' },
     schoolName: { type: String, trim: true, default: '' },
-    approvalStatus: { type: String, enum: ['approved', 'pending', 'rejected'], default: 'approved' },
     lastSeenAt: { type: Date, default: null }
   },
   { timestamps: true }

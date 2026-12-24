@@ -29,7 +29,7 @@ const QuestionSchema = new mongoose.Schema(
       trim: true,
       index: true
     },
-    classNo: { type: Number, default: 12, min: 6, max: 13 },
+    classNo: { type: Number, default: 12, min: 5, max: 13 },
     chapter: { type: String, trim: true, default: '' },
     topic: { type: String, trim: true, default: '' },
     subTopic: { type: String, trim: true, default: '' },
@@ -63,10 +63,19 @@ const QuestionSchema = new mongoose.Schema(
     solutionText: { type: String, default: '' },
     tags: { type: [String], default: [] },
     sortOrder: { type: Number, default: 0 },
+    sourceBankQuestionId: { type: mongoose.Schema.Types.ObjectId, ref: 'Question' },
+    contentKey: { type: String, select: false },
     isBankQuestion: { type: Boolean, default: true },
     schoolId: { type: mongoose.Schema.Types.ObjectId, ref: 'School', default: null, index: true }
   },
   { timestamps: true }
 );
+
+QuestionSchema.index({ schoolId: 1, examId: 1, contentKey: 1 }, {
+  unique: true, partialFilterExpression: { contentKey: { $type: 'string' } }
+});
+QuestionSchema.index({ examId: 1, sourceBankQuestionId: 1 }, {
+  unique: true, partialFilterExpression: { sourceBankQuestionId: { $type: 'objectId' } }
+});
 
 export default mongoose.model('Question', QuestionSchema);

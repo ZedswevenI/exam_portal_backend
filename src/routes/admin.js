@@ -3,6 +3,7 @@ import express from 'express';
 import bcrypt from 'bcryptjs';
 import Exam from '../models/Exam.js';
 import Question from '../models/Question.js';
+import { appendQuestions, copyQuestion, lockedPaperMessage, questionKey, refreshPaperTotals, requireDraftPaper, serializePaperWrite } from '../questionPapers.js';
 import ExamAttempt from '../models/ExamAttempt.js';
 import User from '../models/User.js';
 import Batch from '../models/Batch.js';
@@ -12,6 +13,10 @@ import { requireAuth, requireAdmin } from '../middleware/auth.js';
 
 const router = express.Router();
 router.use(requireAuth, requireAdmin);
+const writePaperByExam = serializePaperWrite(req => req.params.id);
+const writePaperByBody = serializePaperWrite(req => req.body?.examId);
+const writePaperByQuestion = serializePaperWrite(async req =>
+  (await Question.findById(req.params.id).select('examId').lean())?.examId);
 
 // Apply the same school boundary to every exam action, including monitoring.
 router.param('id', async (req, res, next, id) => {
@@ -263,9 +268,8 @@ router.get('/overview', async (req, res) => {
   try {
     const schoolFilter = req.user.schoolId ? { schoolId: req.user.schoolId } : {};
     const qFilter = req.user.schoolId ? { $or: [{ schoolId: req.user.schoolId }, { schoolId: null }] } : {};
-    const [totalStudents, pendingApprovals, exams, totalQuestions, schoolBatches] = await Promise.all([
-      User.countDocuments({ role: 'student', approvalStatus: 'approved', ...schoolFilter }),
-      User.countDocuments({ role: 'student', approvalStatus: 'pending', ...schoolFilter }),
+    const [totalStudents, exams, totalQuestions, schoolBatches] = await Promise.all([
+      User.countDocuments({ role: 'student', ...schoolFilter }),
       Exam.find(schoolFilter).sort({ createdAt: -1 }).lean(),
       Question.countDocuments({ ...qFilter, isBankQuestion: true }),
       Batch.find(schoolFilter).lean()
@@ -361,7 +365,6 @@ router.get('/overview', async (req, res) => {
     res.json({
       stats: {
         activeStudents: totalStudents,
-        pendingApprovals,
         totalExams: exams.length,
         activeExams: liveOrPublished,
         totalQuestions,
@@ -572,7 +575,7 @@ router.get('/exams/:id', async (req, res) => {
 });
 
 // Update exam
-router.put('/exams/:id', async (req, res) => {
+router.put('/exams/:id', writePaperByExam, async (req, res) => {
   try {
     const existing = await Exam.findById(req.params.id).lean();
     if (!existing || !hasSchoolAccess(existing, req.user)) {
@@ -581,7 +584,12 @@ router.put('/exams/:id', async (req, res) => {
     const updateData = { ...(req.body || {}) };
     delete updateData.schoolId;
     delete updateData.status;
+    delete updateData.totalQuestions;
+    delete updateData.totalMarks;
     const changed = { ...existing, ...updateData };
+    if (existing.status !== 'draft' && JSON.stringify(changed.sections) !== JSON.stringify(existing.sections)) {
+      return res.status(409).json({ message: lockedPaperMessage });
+    }
     if (existing.status !== 'draft' && (Number(changed.classNo) !== existing.classNo ||
         changed.examCategory !== existing.examCategory ||
         JSON.stringify(changed.targetBatches) !== JSON.stringify(existing.targetBatches))) {
@@ -657,12 +665,13 @@ router.post('/exams/:id/duplicate', async (req, res) => {
 });
 
 // Delete exam
-router.delete('/exams/:id', async (req, res) => {
+router.delete('/exams/:id', writePaperByExam, async (req, res) => {
   try {
-    const existing = await Exam.findById(req.params.id).select('schoolId').lean();
+    const existing = await Exam.findById(req.params.id).select('schoolId status').lean();
     if (!existing || !hasSchoolAccess(existing, req.user)) {
       return res.status(404).json({ message: 'Exam not found' });
     }
+    if (existing.status !== 'draft') return res.status(409).json({ message: lockedPaperMessage });
     await Question.deleteMany({ examId: req.params.id, isBankQuestion: false });
     await Question.updateMany({ examId: req.params.id }, { $set: { examId: null, sectionId: null } });
     await ExamAttempt.deleteMany({ examId: req.params.id });
@@ -688,7 +697,7 @@ router.get('/exams/:id/audience', async (req, res) => {
   }
 });
 
-router.post('/exams/:id/publish', async (req, res) => {
+router.post('/exams/:id/publish', writePaperByExam, async (req, res) => {
   try {
 
     const exam = await Exam.findById(req.params.id);
@@ -698,7 +707,7 @@ router.post('/exams/:id/publish', async (req, res) => {
     if (exam.scheduledEnd && exam.scheduledEnd <= new Date()) return res.status(400).json({ message: 'Update the expired exam window before publishing' });
     const preview = await audience(exam);
     if (preview.error || !preview.students.length) {
-      return res.status(400).json({ message: preview.error || 'Assign approved students to the selected batches before publishing.' });
+      return res.status(400).json({ message: preview.error || 'Assign students to the selected batches before publishing.' });
     }
     const reviewed = req.body?.reviewedIds;
     if (reviewed && JSON.stringify([...reviewed].sort()) !== JSON.stringify(preview.students.map(s => String(s._id)).sort())) {
@@ -711,7 +720,7 @@ router.post('/exams/:id/publish', async (req, res) => {
     }
     const questions = await Question.find({ examId: exam._id }).lean();
     exam.totalQuestions = questions.length;
-    exam.totalMarks = questions.reduce((s, q) => s + Number(q.positiveMarks || 4), 0);
+    exam.totalMarks = questions.reduce((s, q) => s + (q.positiveMarks ?? 4), 0);
     exam.status = goLiveNow ? 'live' : 'published';
     if (goLiveNow) exam.scheduledStart = new Date();
     exam.publishedAt = new Date();
@@ -879,7 +888,7 @@ router.get('/exams/:id/monitor', async (req, res) => {
     if (!exam) return res.status(404).json({ message: 'Exam not found' });
 
     const [students, attempts] = await Promise.all([
-      User.find({ role: 'student', approvalStatus: 'approved', schoolId: exam.schoolId }).select('-passwordHash').sort({ name: 1 }).lean(),
+      User.find({ role: 'student', schoolId: exam.schoolId }).select('-passwordHash -approvalStatus').sort({ name: 1 }).lean(),
       ExamAttempt.find({ examId: exam._id }).lean()
     ]);
 
@@ -996,7 +1005,11 @@ router.post('/exams/:id/students/:studentId/unlock', async (req, res) => {
   try {
     const attempt = await ExamAttempt.findOneAndUpdate(
       { examId: req.params.id, studentId: req.params.studentId, status: 'paused' },
-      { $set: { status: 'in_progress' } },
+      [{ $set: {
+        status: 'in_progress',
+        violationBaseline: { $ifNull: ['$violationCount', 0] },
+        proctoringRound: { $add: [{ $ifNull: ['$proctoringRound', 0] }, 1] }
+      } }],
       { new: true }
     );
     if (!attempt) return res.status(404).json({ message: 'No locked attempt found for this student' });
@@ -1057,19 +1070,33 @@ router.get('/questions', async (req, res) => {
     if (req.user.schoolId) {
       filter.$or = [{ schoolId: req.user.schoolId }, { schoolId: null }];
     }
-    if (bankOnly === 'true') filter.isBankQuestion = true;
+    if (bankOnly === 'true') {
+      filter.isBankQuestion = true;
+      filter.examId = null;
+    }
     if (questionType) filter.questionType = questionType;
     if (subject) filter.subject = subject;
     if (difficulty) filter.difficulty = difficulty;
-    if (examId) filter.examId = examId;
+    if (req.query.classNo) filter.classNo = Number(req.query.classNo);
+    const topic = String(req.query.topic || '').trim().slice(0, 100).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (topic) filter.$and = [{ $or: [
+      { topic: { $regex: topic, $options: 'i' } }, { chapter: { $regex: topic, $options: 'i' } }
+    ] }];
+    if (examId) {
+      const scope = req.user.schoolId ? { schoolId: req.user.schoolId } : {};
+      if (!await Exam.exists({ _id: examId, ...scope })) return res.status(404).json({ message: 'Exam not found' });
+      filter.examId = examId;
+      delete filter.$or;
+    }
     if (search) {
       const searchOr = [
         { questionText: { $regex: search, $options: 'i' } },
         { topic: { $regex: search, $options: 'i' } },
+        { chapter: { $regex: search, $options: 'i' } },
         { questionCode: { $regex: search, $options: 'i' } }
       ];
       if (filter.$or) {
-        filter.$and = [{ $or: filter.$or }, { $or: searchOr }];
+        filter.$and = [...(filter.$and || []), { $or: filter.$or }, { $or: searchOr }];
         delete filter.$or;
       } else {
         filter.$or = searchOr;
@@ -1090,50 +1117,56 @@ router.get('/questions', async (req, res) => {
   }
 });
 
-// Create Question (either in bank or directly inside an exam — also saved to Question Bank)
-router.post('/questions', async (req, res) => {
+async function saveBankCopies(questions, schoolId) {
+  if (!questions.length) return;
+  const copies = questions.map(question => copyQuestion(question.toObject(), {
+    examId: null, sectionId: null, isBankQuestion: true, sourceBankQuestionId: undefined,
+    questionCode: question.questionCode + '-BANK'
+  }));
+  const bankFilter = { examId: null, schoolId, isBankQuestion: true };
+  await appendQuestions(copies, bankFilter);
+  const sources = await Question.find(bankFilter).lean();
+  const byContent = new Map(sources.map(source => [questionKey(source), source._id]));
+  for (const question of questions) {
+    const sourceId = byContent.get(questionKey(question));
+    if (sourceId) {
+      question.sourceBankQuestionId = sourceId;
+      await question.save();
+    }
+  }
+}
+
+router.post('/questions', writePaperByBody, async (req, res) => {
   try {
     const payload = req.body || {};
-    const questionCode = payload.questionCode || `Q-${Date.now().toString().slice(-6)}-${Math.floor(Math.random() * 90 + 10)}`;
-    const hasExam = Boolean(payload.examId);
-    const q = await Question.create({
-      ...payload,
-      schoolId: req.user.schoolId || null,
-      isBankQuestion: !hasExam,
-      questionCode
-    });
-
-    if (hasExam) {
-      // Also save a copy in the Question Bank
-      await Question.create({
-        ...payload,
-        examId: null,
-        sectionId: null,
-        schoolId: req.user.schoolId || null,
-        isBankQuestion: true,
-        questionCode: `${questionCode}-BANK`
-      }).catch(() => { });
-
-      const qs = await Question.find({ examId: q.examId }).lean();
-      await Exam.findByIdAndUpdate(q.examId, {
-        totalQuestions: qs.length,
-        totalMarks: qs.reduce((s, item) => s + Number(item.positiveMarks || 4), 0)
-      });
+    const exam = await requireDraftPaper(payload.examId, req.user);
+    const schoolId = exam?.schoolId || req.user.schoolId || null;
+    const questionCode = payload.questionCode || 'Q-' + Date.now() + '-' + Math.floor(Math.random() * 900 + 100);
+    const [question] = await appendQuestions([{
+      ...payload, _id: undefined, schoolId, examId: exam?._id || null, isBankQuestion: !exam,
+      sourceBankQuestionId: undefined, questionCode
+    }], exam ? { examId: exam._id } : { schoolId, examId: null, isBankQuestion: true });
+    if (!question) return res.status(409).json({ message: 'This question already exists.' });
+    if (exam) {
+      await refreshPaperTotals(exam._id);
+      await saveBankCopies([question], schoolId);
     }
-    res.status(201).json({ question: q });
+    res.status(201).json({ question });
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    res.status(err.status || 500).json({ message: err.message });
   }
 });
 
-// Bulk Import Questions (CRM-compatible JSON / CSV-parsed payload)
-router.post('/questions/import', async (req, res) => {
+
+router.post('/questions/import', writePaperByBody, async (req, res) => {
   try {
     const { questions = [], examId = null, sectionId = null } = req.body || {};
     if (!Array.isArray(questions) || !questions.length) {
       return res.status(400).json({ message: 'questions[] array is required and must be non-empty' });
     }
 
+    const exam = await requireDraftPaper(examId, req.user);
+    const schoolId = exam?.schoolId || req.user.schoolId || null;
     const VALID_SUBJECTS = ['Physics', 'Chemistry', 'Mathematics', 'Biology'];
     const VALID_TYPES = ['mcq_single', 'mcq_multi', 'integer', 'numeric', 'true_false', 'subjective', 'passage_qns', 'matrix'];
     const docs = [];
@@ -1173,21 +1206,22 @@ router.post('/questions/import', async (req, res) => {
       docs.push({
         questionCode: code,
         examId: examId || null,
-        sectionId: sectionId || null,
+        sectionId: exam ? raw.sectionId || sectionId || subject : null,
         isBankQuestion: !examId,
-        schoolId: req.user.schoolId || null,
+        schoolId,
         subject,
-        classNo: Math.min(13, Math.max(6, Number(raw.classNo) || 12)),
+        classNo: Math.min(13, Math.max(5, Number(raw.classNo) || 12)),
         chapter: String(raw.chapter || '').trim(),
         topic: String(raw.topic || raw.topicId || 'General').trim(),
         subTopic: String(raw.subTopic || raw.subTopicId || '').trim(),
+        topicCode: String(raw.topicCode || '').trim(),
         questionType,
         difficulty: ['easy', 'medium', 'hard'].includes(String(raw.difficulty || '').toLowerCase())
           ? String(raw.difficulty).toLowerCase()
           : 'medium',
         positiveMarks: Number(raw.positiveMarks ?? 4),
         negativeMarks: Number(raw.negativeMarks ?? 1),
-        hasPartialMarking: raw.hasPartialMarking === true || Number(raw.partialMarkPerCorrect || 0) > 0,
+        hasPartialMarking: raw.hasPartialMarking ?? (Number(raw.partialMarkPerCorrect || 0) > 0),
         partialMarkPerCorrect: Number(raw.partialMarkPerCorrect ?? 1),
         numericMin: raw.numericMin !== undefined && raw.numericMin !== null && raw.numericMin !== '' ? Number(raw.numericMin) : null,
         numericMax: raw.numericMax !== undefined && raw.numericMax !== null && raw.numericMax !== '' ? Number(raw.numericMax) : null,
@@ -1211,134 +1245,101 @@ router.post('/questions/import', async (req, res) => {
       return res.status(400).json({ message: errors[0], errors });
     }
 
-    const inserted = await Question.insertMany(docs, { ordered: false });
-
-    if (examId) {
-      // Also save copies in the Question Bank
-      const bankDocs = docs.map((d) => ({
-        ...d,
-        examId: null,
-        sectionId: null,
-        isBankQuestion: true,
-        questionCode: `${d.questionCode}-BANK`
-      }));
-      await Question.insertMany(bankDocs, { ordered: false }).catch(() => { });
-
-      const qs = await Question.find({ examId }).lean();
-      await Exam.findByIdAndUpdate(examId, {
-        totalQuestions: qs.length,
-        totalMarks: qs.reduce((s, item) => s + Number(item.positiveMarks || 4), 0)
-      });
+    docs.sort((a, b) => a.sortOrder - b.sortOrder);
+    const inserted = await appendQuestions(docs, exam ? { examId: exam._id } : { examId: null, schoolId, isBankQuestion: true });
+    if (exam) {
+      await refreshPaperTotals(exam._id);
+      await saveBankCopies(inserted, schoolId);
     }
-
+    const skippedCount = docs.length - inserted.length;
     res.status(201).json({
-      message: `Imported ${inserted.length} question(s) successfully`,
-      importedCount: inserted.length,
-      errors,
-      questions: inserted
+      message: 'Imported ' + inserted.length + ' questions. Skipped ' + skippedCount + ' duplicates.',
+      importedCount: inserted.length, skippedCount, errors, questions: inserted
     });
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    res.status(err.status || 500).json({ message: err.message });
   }
 });
 
-// Assign existing bank questions to an exam
-router.post('/exams/:id/assign-questions', async (req, res) => {
+
+router.post('/exams/:id/assign-questions', writePaperByExam, async (req, res) => {
   try {
+    const exam = await requireDraftPaper(req.params.id, req.user);
     const { questionIds = [], sectionId = '' } = req.body || {};
-    const exam = await Exam.findById(req.params.id);
-    if (!exam) return res.status(404).json({ message: 'Exam not found' });
-
-    const bankQuestions = await Question.find({ _id: { $in: questionIds } }).lean();
-    let createdCount = 0;
-
-    for (const bq of bankQuestions) {
-      if (bq.examId && bq.examId.toString() === exam._id.toString()) continue;
-      await Question.create({
-        questionCode: `${bq.questionCode}-${exam.examCode}-${Math.floor(Math.random() * 900 + 100)}`,
-        examId: exam._id,
-        sectionId: sectionId || bq.subject,
-        subject: bq.subject,
-        chapter: bq.chapter,
-        topic: bq.topic,
-        topicCode: bq.topicCode,
-        questionType: bq.questionType,
-        difficulty: bq.difficulty,
-        positiveMarks: bq.positiveMarks,
-        negativeMarks: bq.negativeMarks,
-        questionText: bq.questionText,
-        options: bq.options,
-        correctAnswer: bq.correctAnswer,
-        solutionText: bq.solutionText,
-        sortOrder: createdCount + 1,
-        isBankQuestion: false
-      });
-      createdCount++;
+    if (!Array.isArray(questionIds) || !questionIds.length) {
+      return res.status(400).json({ message: 'Select at least one bank question.' });
     }
-
-    const allQs = await Question.find({ examId: exam._id }).lean();
-    exam.totalQuestions = allQs.length;
-    exam.totalMarks = allQs.reduce((s, q) => s + Number(q.positiveMarks || 4), 0);
-    await exam.save();
-
-    res.json({ exam, assigned: createdCount });
+    const ids = [...new Set(questionIds.map(String))];
+    const filter = { _id: { $in: ids }, isBankQuestion: true, examId: null };
+    if (req.user.schoolId) filter.schoolId = { $in: [req.user.schoolId, null] };
+    const sources = await Question.find(filter).lean();
+    if (sources.length !== ids.length) return res.status(404).json({ message: 'A selected bank question is unavailable.' });
+    const priorCodes = await Question.distinct('questionCode', { examId: exam._id });
+    const byId = new Map(sources.map(q => [String(q._id), q]));
+    const docs = ids.map(id => byId.get(id))
+      .filter(q => !priorCodes.some(code => code.startsWith(q.questionCode + '-' + exam.examCode + '-')))
+      .map(q => copyQuestion(q, {
+        examId: exam._id, schoolId: exam.schoolId, sourceBankQuestionId: q._id,
+        sectionId: sectionId || q.sectionId || q.subject,
+        isBankQuestion: false, questionCode: exam.examCode + '-' + q._id
+      }));
+    const inserted = await appendQuestions(docs, { examId: exam._id });
+    const updated = await refreshPaperTotals(exam._id);
+    res.json({ exam: updated, assigned: inserted.length, skippedCount: ids.length - inserted.length });
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    res.status(err.status || 500).json({ message: err.message });
   }
 });
+
 
 // Update Question
-router.put('/questions/:id', async (req, res) => {
+router.put('/questions/:id', writePaperByQuestion, async (req, res) => {
   try {
-    const schoolFilter = req.user.schoolId ? { schoolId: req.user.schoolId } : {};
-    const existing = await Question.findOne({ _id: req.params.id, ...schoolFilter });
+    const existing = await Question.findById(req.params.id);
     if (!existing) return res.status(404).json({ message: 'Question not found' });
+    if (existing.examId) await requireDraftPaper(existing.examId, req.user);
+    else if (req.user.schoolId && String(existing.schoolId) !== String(req.user.schoolId)) {
+      return res.status(404).json({ message: 'Question not found' });
+    }
 
     const payload = { ...(req.body || {}) };
-    delete payload._id;
-    delete payload.schoolId;
+    for (const key of ['_id', 'schoolId', 'examId', 'isBankQuestion', 'sourceBankQuestionId', 'contentKey']) delete payload[key];
     Object.assign(existing, payload);
+    const identityFields = ['questionText', 'subject', 'questionType', 'options', 'passageText', 'instructionText', 'leftColumn', 'rightColumn'];
+    if (identityFields.some(field => existing.isModified(field))) existing.contentKey = questionKey(existing);
     await existing.save();
 
-    if (existing.examId) {
-      const allQs = await Question.find({ examId: existing.examId }).lean();
-      await Exam.findByIdAndUpdate(existing.examId, {
-        totalQuestions: allQs.length,
-        totalMarks: allQs.reduce((s, item) => s + Number(item.positiveMarks || 4), 0)
-      });
-    }
+    if (existing.examId) await refreshPaperTotals(existing.examId);
     res.json({ question: existing });
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    const duplicate = err.code === 11000;
+    res.status(duplicate ? 409 : err.status || 500).json({ message: duplicate ? 'This question already exists.' : err.message });
   }
 });
 
 // Delete Question
-router.delete('/questions/:id', async (req, res) => {
+router.delete('/questions/:id', writePaperByQuestion, async (req, res) => {
   try {
-    const filter = { _id: req.params.id };
-    if (req.user.schoolId) filter.schoolId = req.user.schoolId;
-    const q = await Question.findOneAndDelete(filter);
-    if (!q) return res.status(404).json({ message: 'Question not found in this school' });
-    if (q?.examId) {
-      const allQs = await Question.find({ examId: q.examId }).lean();
-      await Exam.findByIdAndUpdate(q.examId, {
-        totalQuestions: allQs.length,
-        totalMarks: allQs.reduce((s, item) => s + Number(item.positiveMarks || 4), 0)
-      });
+    const q = await Question.findById(req.params.id);
+    if (!q) return res.status(404).json({ message: 'Question not found' });
+    if (q.examId) await requireDraftPaper(q.examId, req.user);
+    else if (req.user.schoolId && String(q.schoolId) !== String(req.user.schoolId)) {
+      return res.status(404).json({ message: 'Question not found' });
     }
+    await q.deleteOne();
+    if (q.examId) await refreshPaperTotals(q.examId);
     res.json({ message: 'Question deleted' });
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    res.status(err.status || 500).json({ message: err.message });
   }
 });
 
-// Students & Approvals (scoped to school)
+// Students (scoped to school)
 router.get('/students', async (req, res) => {
   try {
     const filter = { role: 'student' };
     if (req.user.schoolId) filter.schoolId = req.user.schoolId;
-    const students = await User.find(filter).select('-passwordHash').sort({ createdAt: -1 }).lean();
+    const students = await User.find(filter).select('-passwordHash -approvalStatus').sort({ createdAt: -1 }).lean();
     res.json({ students });
   } catch (err) {
     res.status(500).json({ message: err.message });
@@ -1372,8 +1373,7 @@ router.post('/students', async (req, res) => {
       rollNo,
       classLevel: classLevel || 'Class 12',
       preparingFor: Array.isArray(preparingFor) ? preparingFor : [],
-      batchName: batchName || '',
-      approvalStatus: 'approved'
+      batchName: batchName || ''
     });
     const { passwordHash: _ph, ...safe } = student.toObject();
     res.status(201).json({ student: safe });
@@ -1447,8 +1447,7 @@ router.post('/students/import', async (req, res) => {
         rollNo,
         classLevel: level,
         preparingFor: [target],
-        batchName,
-        approvalStatus: 'approved'
+        batchName
       });
       const { passwordHash: _ph, ...safe } = doc.toObject();
       created.push(safe);
@@ -1472,10 +1471,10 @@ router.put('/students/:id', async (req, res) => {
     const filter = { _id: req.params.id, role: 'student' };
     if (req.user.schoolId) filter.schoolId = req.user.schoolId;
 
-    const existing = await User.findOne(filter);
+    const existing = await User.findOne(filter).select('-approvalStatus');
     if (!existing) return res.status(404).json({ message: 'Student not found' });
 
-    const { name, email, mobile, rollNo, classLevel, batchName, approvalStatus, password } = req.body || {};
+    const { name, email, mobile, rollNo, classLevel, batchName, password } = req.body || {};
 
     if (email !== undefined) {
       const normEmail = String(email).trim().toLowerCase();
@@ -1503,9 +1502,6 @@ router.put('/students/:id', async (req, res) => {
     existing.preparingFor = nextTargets;
     if (classLevel !== undefined) existing.classLevel = String(classLevel).trim();
     if (batchName !== undefined) existing.batchName = String(batchName).trim();
-    if (approvalStatus !== undefined && ['approved', 'pending', 'rejected'].includes(approvalStatus)) {
-      existing.approvalStatus = approvalStatus;
-    }
     if (password && String(password).trim()) {
       existing.passwordHash = await bcrypt.hash(String(password).trim(), 10);
     }
@@ -1524,7 +1520,7 @@ router.get('/batches', async (req, res) => {
     const schoolFilter = req.user.schoolId ? { schoolId: req.user.schoolId } : {};
     const [batches, students] = await Promise.all([
       Batch.find(schoolFilter).sort({ batchName: 1 }).lean(),
-      User.find({ role: 'student', approvalStatus: 'approved', ...schoolFilter }).select('name email rollNo batchName classLevel preparingFor').lean()
+      User.find({ role: 'student', ...schoolFilter }).select('name email rollNo batchName classLevel preparingFor').lean()
     ]);
 
     const enriched = batches.map((b) => {
@@ -1644,7 +1640,7 @@ router.post('/batches/:id/map-students', async (req, res) => {
       return res.status(404).json({ message: 'Batch not found' });
     }
     if (!Array.isArray(studentIds)) return res.status(400).json({ message: 'Invalid student list' });
-    const scope = { role: 'student', schoolId: batch.schoolId, approvalStatus: 'approved' };
+    const scope = { role: 'student', schoolId: batch.schoolId };
     if (req.body.previousIds) {
       const current = await User.find({ ...scope, batchName: batch.batchName }).distinct('_id');
       if (JSON.stringify(current.map(String).sort()) !== JSON.stringify([...req.body.previousIds].sort())) {
@@ -1654,7 +1650,7 @@ router.post('/batches/:id/map-students', async (req, res) => {
     const selected = await User.find({ ...scope, _id: { $in: studentIds } }).lean();
     if (selected.length !== studentIds.length || selected.some(s => s.classLevel !== batch.classLevel ||
       (s.preparingFor?.length && !s.preparingFor.includes(batch.targetExam)))) {
-      return res.status(400).json({ message: 'Choose approved students in the same class and target exam.' });
+      return res.status(400).json({ message: 'Choose students in the same class and target exam.' });
     }
     const moving = selected.filter(s => s.batchName && s.batchName !== 'Unassigned' && s.batchName !== batch.batchName);
     if (moving.some(s => !transfers.some(t => t.id === String(s._id) && t.from === s.batchName))) {
@@ -1671,39 +1667,6 @@ router.post('/batches/:id/map-students', async (req, res) => {
     }
 
     res.json({ message: `Mapped ${studentIds.length} student(s) to ${batch.batchName}`, batch });
-  } catch (err) {
-    res.status(500).json({ message: err.message });
-  }
-});
-
-router.post('/students/:id/approve', async (req, res) => {
-  try {
-    const { batchName } = req.body || {};
-    const update = { approvalStatus: 'approved' };
-    if (batchName) {
-      const student = await User.findOne({ _id: req.params.id, schoolId: req.user.schoolId, role: 'student' });
-      if (!student) return res.status(404).json({ message: 'Student not found' });
-      const invalid = await validatePlacement(req.user.schoolId, student.classLevel, student.preparingFor, batchName);
-      if (invalid) return res.status(400).json({ message: invalid });
-      update.batchName = batchName;
-    }
-    const filter = { _id: req.params.id, role: 'student' };
-    if (req.user.schoolId) filter.schoolId = req.user.schoolId;
-    const student = await User.findOneAndUpdate(filter, update, { new: true }).select('-passwordHash');
-    if (!student) return res.status(404).json({ message: 'Student not found' });
-    res.json({ student });
-  } catch (err) {
-    res.status(500).json({ message: err.message });
-  }
-});
-
-router.post('/students/:id/reject', async (req, res) => {
-  try {
-    const filter = { _id: req.params.id, role: 'student' };
-    if (req.user.schoolId) filter.schoolId = req.user.schoolId;
-    const student = await User.findOneAndUpdate(filter, { approvalStatus: 'rejected' }, { new: true }).select('-passwordHash');
-    if (!student) return res.status(404).json({ message: 'Student not found' });
-    res.json({ student });
   } catch (err) {
     res.status(500).json({ message: err.message });
   }

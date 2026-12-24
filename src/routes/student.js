@@ -9,8 +9,8 @@ import { evaluateExamAttempts } from './admin.js';
 
 const router = express.Router();
 router.use(requireAuth, (req, res, next) => {
-  if (req.user.role !== 'student' || !req.user.schoolId || req.user.approvalStatus !== 'approved') {
-    return res.status(403).json({ message: 'An approved school student account is required.' });
+  if (req.user.role !== 'student' || !req.user.schoolId) {
+    return res.status(403).json({ message: 'A school student account is required.' });
   }
   next();
 });
@@ -242,7 +242,9 @@ router.post('/exams/:id/start', async (req, res) => {
 
     res.json({ exam: safeExam, questions, attempt: {
       ...attemptSummary(exam, attempt),
+      attemptId: attempt._id,
       violationCount: attempt.violationCount,
+      proctoringRound: attempt.proctoringRound || 0,
       answers: attempt.answers.map(({ questionId, selectedOptions, numericValue, markedForReview, visited, timeSpentSeconds }) =>
         ({ questionId, selectedOptions, numericValue, markedForReview, visited, timeSpentSeconds }))
     } });
@@ -271,8 +273,8 @@ router.post('/exams/:id/answer', async (req, res) => {
         message: 'Exam has been paused by the Administrator.'
       });
     }
-    if (['ended', 'result_published'].includes(exam.status)) {
-      return res.status(400).json({ ended: true, message: 'Exam has ended.' });
+    if (exam.status !== 'live') {
+      return res.status(409).json({ ended: ['ended', 'result_published'].includes(exam.status), message: 'Exam is not live.' });
     }
 
     const { questionId, selectedOptions, numericValue, markedForReview, visited, timeSpentSeconds, timeRemainingSeconds } = req.body || {};
@@ -291,22 +293,28 @@ router.post('/exams/:id/answer', async (req, res) => {
       });
     }
 
-    if (typeof timeRemainingSeconds === 'number') {
-      attempt.timeRemainingSeconds = timeRemainingSeconds;
-    }
-
+    const set = {};
     if (questionId) {
-      const idx = attempt.answers.findIndex((a) => a.questionId.toString() === questionId);
-      if (idx >= 0) {
-        if (selectedOptions !== undefined) attempt.answers[idx].selectedOptions = selectedOptions;
-        if (numericValue !== undefined) attempt.answers[idx].numericValue = numericValue;
-        if (markedForReview !== undefined) attempt.answers[idx].markedForReview = markedForReview;
-        if (visited !== undefined) attempt.answers[idx].visited = visited;
-        if (typeof timeSpentSeconds === 'number') attempt.answers[idx].timeSpentSeconds = timeSpentSeconds;
+      if (!attempt.answers.some(a => String(a.questionId) === questionId)) {
+        return res.status(400).json({ message: 'Question is not in this attempt.' });
       }
+      if (Array.isArray(selectedOptions)) set['answers.$.selectedOptions'] = selectedOptions;
+      if (typeof numericValue === 'string') set['answers.$.numericValue'] = numericValue;
+      if (typeof markedForReview === 'boolean') set['answers.$.markedForReview'] = markedForReview;
+      if (typeof visited === 'boolean') set['answers.$.visited'] = visited;
+      if (Number.isFinite(timeSpentSeconds)) set['answers.$.timeSpentSeconds'] = Math.max(0, Math.floor(timeSpentSeconds));
     }
 
-    await attempt.save();
+    const round = attempt.proctoringRound || 0;
+    if (req.body?.proctoringRound !== undefined && req.body.proctoringRound !== round) {
+      return res.status(409).json({ staleRound: true, message: 'The attempt was resumed. Retrying with its current state.' });
+    }
+    const filter = { _id: attempt._id, status: 'in_progress', $expr: { $eq: [{ $ifNull: ['$proctoringRound', 0] }, round] } };
+    if (questionId) filter['answers.questionId'] = questionId;
+    const update = { $set: { ...set, updatedAt: new Date() } };
+    if (Number.isFinite(timeRemainingSeconds)) update.$min = { timeRemainingSeconds: Math.max(0, Math.floor(timeRemainingSeconds)) };
+    const saved = await ExamAttempt.updateOne(filter, update);
+    if (!saved.matchedCount) return res.status(409).json({ staleRound: true, message: 'Attempt state changed. Rechecking status.' });
     res.json({ ok: true, examStatus: exam.status });
   } catch (err) {
     res.status(500).json({ message: err.message });
@@ -318,23 +326,40 @@ router.post('/exams/:id/answer', async (req, res) => {
 // fullscreen_exit -> 1st = warning, 2nd+ = lock exam until Admin resumes
 router.post('/exams/:id/violation', async (req, res) => {
   try {
-    const { type = 'tab_switch', detail = '' } = req.body || {};
-    const attempt = await ExamAttempt.findOne({
-      examId: req.params.id,
-      studentId: req.user._id,
-      status: { $in: ['in_progress', 'paused'] }
-    });
-    if (!attempt) return res.status(200).json({ ok: false });
-
-    attempt.violations.push({ type, detail, timestamp: new Date() });
-    attempt.violationCount = attempt.violations.length;
-    const isTabOrBlur = type === 'tab_switch' || type === 'window_blur';
-    const locked = isTabOrBlur || attempt.violationCount >= 2;
-    if (locked) {
-      attempt.status = 'paused';
+    const exam = await Exam.findById(req.params.id).lean();
+    if (!exam || !hasSchoolAccess(exam, req.user)) return res.status(404).json({ message: 'Exam not found' });
+    const { type, detail = '', eventId, proctoringRound } = req.body || {};
+    if (!['tab_switch', 'fullscreen_exit', 'window_blur', 'copy_paste'].includes(type)) {
+      return res.status(400).json({ message: 'Unknown proctoring event' });
     }
-    await attempt.save();
-    res.json({ ok: true, violationCount: attempt.violationCount, locked, reason: type });
+    const filter = { examId: exam._id, studentId: req.user._id };
+    const attempt = await ExamAttempt.findOne(filter).lean();
+    if (!attempt) return res.status(404).json({ message: 'Attempt not found' });
+    const round = attempt.proctoringRound || 0;
+    if (exam.status !== 'live' || proctoringRound !== undefined && proctoringRound !== round) {
+      return res.json({ ok: false, proctoringRound: round, violationCount: attempt.violationCount });
+    }
+    const event = { type, detail: String(detail).slice(0, 200), timestamp: new Date() };
+    if (typeof eventId === 'string' && eventId.length <= 80) {
+      event.eventId = eventId;
+      filter['violations.eventId'] = { $ne: eventId };
+    }
+    const isTabOrBlur = type === 'tab_switch' || type === 'window_blur';
+    filter.status = 'in_progress';
+    filter.$expr = { $eq: [{ $ifNull: ['$proctoringRound', 0] }, round] };
+    const updated = await ExamAttempt.findOneAndUpdate(filter, [
+      { $set: {
+        violations: { $concatArrays: [{ $ifNull: ['$violations', []] }, [{ $literal: event }]] },
+        violationCount: { $add: [{ $ifNull: ['$violationCount', 0] }, 1] }
+      } },
+      { $set: { status: { $cond: [
+        isTabOrBlur || { $gte: [{ $subtract: ['$violationCount', { $ifNull: ['$violationBaseline', 0] }] }, 2] },
+        'paused', 'in_progress'
+      ] } } }
+    ], { new: true }).lean();
+    const latest = updated || await ExamAttempt.findById(attempt._id).lean() || attempt;
+    res.json({ ok: Boolean(updated), violationCount: latest.violationCount, locked: latest.status === 'paused',
+      proctoringRound: latest.proctoringRound || 0 });
   } catch (err) {
     res.status(500).json({ message: err.message });
   }
@@ -344,12 +369,20 @@ router.post('/exams/:id/violation', async (req, res) => {
 router.get('/exams/:id/status', async (req, res) => {
   try {
     const [exam, attempt] = await Promise.all([
-      Exam.findById(req.params.id).select('status').lean(),
-      ExamAttempt.findOne({ examId: req.params.id, studentId: req.user._id }).select('status violationCount').lean()
+      Exam.findById(req.params.id).select('status schoolId targetBatches classNo examCategory removedStudents disabledStudents').lean(),
+      ExamAttempt.findOne({ examId: req.params.id, studentId: req.user._id }).select('status violationCount proctoringRound timeRemainingSeconds').lean()
     ]);
+    if (!exam || exam.status === 'draft' || !hasSchoolAccess(exam, req.user)) {
+      return res.status(404).json({ message: 'Exam not found' });
+    }
+    if ((exam.disabledStudents || []).some(id => String(id) === String(req.user._id))) {
+      return res.status(403).json({ disabledForStudent: true, message: 'Your access to this examination has been disabled by the Administrator.' });
+    }
     res.json({
-      examStatus: exam?.status || null,
-      attemptStatus: attempt?.status || null,
+      examStatus: exam.status,
+      attemptStatus: attemptSummary(exam, attempt)?.status || null,
+      proctoringRound: attempt?.proctoringRound || 0,
+      timeRemainingSeconds: attempt?.timeRemainingSeconds,
       violationCount: attempt?.violationCount || 0
     });
   } catch (err) {
@@ -363,7 +396,7 @@ router.post('/exams/:id/submit', async (req, res) => {
     const exam = await Exam.findById(req.params.id).lean();
     if (!exam || !hasSchoolAccess(exam, req.user)) return res.status(404).json({ message: 'Exam not found' });
     if (exam.status === 'paused') return res.status(423).json({ message: 'Exam is paused' });
-    if (exam.status !== 'live') return res.status(409).json({ message: 'Exam is closed' });
+    if (exam.status !== 'live') return res.status(409).json({ ended: ['ended', 'result_published'].includes(exam.status), message: 'Exam is closed' });
     if ([...(exam.disabledStudents || []), ...(exam.removedStudents || [])].some(id => String(id) === String(req.user._id))) {
       return res.status(403).json({ message: 'Exam access disabled' });
     }
@@ -377,11 +410,16 @@ router.post('/exams/:id/submit', async (req, res) => {
       });
     }
 
-    if (attempt.status !== 'in_progress') return res.status(409).json({ message: 'Already submitted' });
+    if (attempt.status !== 'in_progress') return res.status(409).json({ forceSubmitted: true, message: 'Already submitted' });
+    const round = attempt.proctoringRound || 0;
+    if (req.body?.proctoringRound !== undefined && req.body.proctoringRound !== round) {
+      return res.status(409).json({ staleRound: true, message: 'Attempt state changed. Rechecking status.' });
+    }
 
+    const update = { $set: { status: 'submitted', submittedAt: new Date() } };
     if (Array.isArray(answers)) {
       const incomingMap = new Map(answers.map((a) => [String(a.questionId), a]));
-      attempt.answers = attempt.answers.map((existing) => {
+      update.$set.answers = attempt.answers.map((existing) => {
         const inc = incomingMap.get(existing.questionId.toString());
         if (!inc) return existing;
         return {
@@ -395,15 +433,17 @@ router.post('/exams/:id/submit', async (req, res) => {
       });
     }
 
-    attempt.status = 'submitted';
-    attempt.submittedAt = new Date();
-    if (typeof timeRemainingSeconds === 'number') {
-      attempt.timeRemainingSeconds = timeRemainingSeconds;
+    if (Number.isFinite(timeRemainingSeconds)) {
+      update.$min = { timeRemainingSeconds: Math.max(0, Math.floor(timeRemainingSeconds)) };
     }
-    await attempt.save();
+    const submitted = await ExamAttempt.findOneAndUpdate(
+      { _id: attempt._id, status: 'in_progress', $expr: { $eq: [{ $ifNull: ['$proctoringRound', 0] }, round] } },
+      update, { new: true }
+    );
+    if (!submitted) return res.status(409).json({ staleRound: true, message: 'Attempt state changed. Rechecking status.' });
 
     await evaluateExamAttempts(req.params.id);
-    res.json({ attempt: { status: 'submitted', submittedAt: attempt.submittedAt } });
+    res.json({ attempt: { status: 'submitted', submittedAt: submitted.submittedAt } });
   } catch (err) {
     res.status(500).json({ message: err.message });
   }

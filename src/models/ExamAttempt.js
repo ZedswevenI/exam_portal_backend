@@ -58,11 +58,14 @@ const ExamAttemptSchema = new mongoose.Schema(
     rank: { type: Number, default: null },
     submittedByAdmin: { type: Boolean, default: false },
     violationCount: { type: Number, default: 0 },
+    violationBaseline: { type: Number, default: 0 },
+    proctoringRound: { type: Number, default: 0 },
     violations: {
       type: [
         {
           type: { type: String, required: true }, // 'tab_switch', 'fullscreen_exit', 'window_blur', 'copy_paste'
           detail: { type: String, default: '' },
+          eventId: { type: String },
           timestamp: { type: Date, default: Date.now }
         }
       ],
